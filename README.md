@@ -1,0 +1,133 @@
+# Roon Web Interface
+
+A self-hosted web frontend for Roon, built on FastAPI + WebSockets and the public
+[`roonapi`](https://github.com/pavoni/pyroon) Python library. The UI is editorial-dark,
+album-art-forward, and intended to feel like a stripped-down, web-native take on the
+desktop client for daily use.
+
+## Honest scope note
+
+The public Roon API exposes everything you need to **listen** to your library, but
+not everything the desktop client does. Here's what is and isn't covered:
+
+**Covered**
+- Browse the library (Albums, Artists, Composers, Genres, Playlists, Tags, Internet Radio)
+- Search across the library
+- Tidal / Qobuz playback (once those services are configured in Roon proper)
+- Multi-zone playback control: play / pause / next / previous / seek / shuffle / repeat
+- Per-output volume and mute, including grouped outputs
+- Output grouping and ungrouping
+- Zone transfer ("send what I'm playing here over to the kitchen")
+- The Roon queue, with click-to-jump
+- Real-time state push over WebSockets (no polling)
+- Album / artist artwork (proxied through the server, with cache headers)
+
+**Not covered (private API only)**
+- DSP engine: parametric EQ, convolution, headroom, crossfeed, room correction
+- Audio device setup (exclusive mode, sample-rate matching, integer mode)
+- Streaming-service account configuration (Tidal/Qobuz must be set up in Roon proper)
+- Library import paths, watched folders, file scanning settings
+- Backup / restore
+- Roon ARC (mobile remote)
+
+If you need any of those, use the Roon desktop client. This web app is for the
+listen-and-browse loop, which is ~95% of normal Roon use.
+
+## Setup
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app:app --host 0.0.0.0 --port 8000
+```
+
+Then open http://localhost:8000 in any browser on your network.
+
+### First-time pairing
+
+The first time you connect to a Roon Core:
+
+1. The web app will discover your Core (or you can enter the IP manually).
+2. Click Connect. It'll appear to hang for ~30 seconds — this is normal.
+3. **In the Roon desktop client, go to Settings → Extensions.** You'll see
+   "Roon Web Interface" listed as a pending extension. Click **Enable**.
+4. The web app will finish connecting and save its auth token.
+
+The token is persisted to `roon_token.txt` in the working directory, so this is a
+one-time step. The Core's address is saved to `roon_core.json`.
+
+If you want to relocate those files (e.g. to mount a config directory in a
+container), set `ROON_WEB_DATA=/path/to/dir`.
+
+## Architecture
+
+```
+roon-web/
+├── app.py                 # FastAPI app — REST endpoints, image proxy, WebSocket
+├── roon_manager.py        # Singleton Roon connection + serializers + bridge
+│                            from roonapi's threaded callbacks to asyncio
+├── requirements.txt
+├── templates/
+│   └── index.html         # Single-page app shell
+└── static/
+    ├── styles.css         # Editorial-dark theme (Fraunces + Manrope)
+    └── app.js             # Browse state machine, player, queue, setup
+```
+
+The interesting bits:
+
+- **Browse state machine.** Roon's browse API is session-based: you call
+  `browse_browse({pop_all: true, hierarchy: 'albums'})` to start, then
+  `browse_load()` to page items, then `browse_browse({item_key})` to drill in or
+  trigger an action. The frontend in `app.js` (`navigateRoot`, `selectItem`,
+  `navigateBack`, `loadCurrent`) implements this with a per-tab session key.
+
+- **Threaded → async bridge.** `roonapi` invokes its `state_callback` and
+  `queue_callback` on its own worker thread. `RoonManager` captures the FastAPI
+  event loop at startup and uses `asyncio.run_coroutine_threadsafe` to push
+  payloads to the WebSocket broadcaster from those callbacks safely.
+
+- **Image proxy.** `roon.get_image()` returns a URL on the Roon Core (which
+  isn't necessarily reachable from the browser if you're proxying this app).
+  `/api/image/{key}` fetches and re-serves with a 1-day cache header.
+
+## Running it as a service
+
+If you want this running 24/7, drop a systemd unit at
+`/etc/systemd/system/roon-web.service`:
+
+```ini
+[Unit]
+Description=Roon Web Interface
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/roon-web
+Environment=ROON_WEB_DATA=/srv/roon-web
+ExecStart=/srv/roon-web/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
+Restart=on-failure
+User=roon
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl enable --now roon-web` and you're set.
+
+## Known rough edges
+
+- **Repeat modes:** the repeat button cycles `off → all → one → off`. Roon
+  occasionally rejects the `loop_one` setting on grouped outputs depending on
+  the source — the button will appear to revert if that happens.
+- **Action menus:** when you select an item in the browse view, Roon may return
+  an action_list (Play Now / Add Next / Add to Queue / Start Radio). The current
+  code just executes the default action returned by the server. Implementing the
+  full menu is a TODO — wire it up by reading `r.action === 'list'` with the
+  `list.hint === 'action_list'` and showing the `action-sheet` element that's
+  already in the HTML.
+- **Queue jump:** clicking a queue item is currently a no-op. The public roonapi
+  doesn't expose a `play_from_queue` primitive; jumping to an arbitrary queue
+  position requires the private API.
+- **Headers:** if you proxy this behind nginx, make sure to enable WebSocket
+  upgrades on `/ws`.
