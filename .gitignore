@@ -1,0 +1,3 @@
+# Written by the app when it pairs with a Roon Core. The token is a credential.
+roon_token.txt
+roon_core.json

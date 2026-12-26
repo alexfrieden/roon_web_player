@@ -56,8 +56,18 @@ The first time you connect to a Roon Core:
 The token is persisted to `roon_token.txt` in the working directory, so this is a
 one-time step. The Core's address is saved to `roon_core.json`.
 
-If you want to relocate those files (e.g. to mount a config directory in a
-container), set `ROON_WEB_DATA=/path/to/dir`.
+Both files are ignored by git. The token is a credential, so never commit it. If
+it leaks, or you delete it, remove the extension in Roon under Settings →
+Extensions, delete `roon_token.txt`, restart the app and pair again. The app
+writes a new token.
+
+To keep the files outside the checkout (or to mount a config directory in a
+container), create a directory and point `ROON_WEB_DATA` at it:
+
+```bash
+mkdir -p ~/.config/roon-web && chmod 700 ~/.config/roon-web
+ROON_WEB_DATA=~/.config/roon-web uvicorn app:app --host 0.0.0.0 --port 8000
+```
 
 ## Architecture
 
