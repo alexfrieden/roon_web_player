@@ -21,7 +21,6 @@
     outputs: [],
     selectedZoneId: null,
     queue: [],
-    queueZoneId: null,
     seekPosition: null,         // tracked between websocket events
     seekUpdatedAt: 0,
     seekDragging: false,
@@ -31,12 +30,19 @@
     currentItems: [],
     currentHierarchy: 'browse',
     currentSessionKey: 'default',
-    pendingActionItem: null,    // for action sheet
+    tileMode: false,            // current list is shown as an artwork grid
   };
 
   let ws = null;
   let wsReconnectTimer = null;
   let seekTickTimer = null;
+  let navToken = 0;             // bumped per navigation so late responses are dropped
+  let loadingTimer = null;
+  let loadMoreObserver = null;
+  let zonesSignature = null;
+  let sheetReturnFocus = null;
+
+  const PAGE_SIZE = 200;
 
   // ============== utils ==============
   const $ = (sel) => document.querySelector(sel);
@@ -64,6 +70,23 @@
     return h ? `${h}:${String(m).padStart(2,'0')}:${String(sec).padStart(2,'0')}`
              : `${m}:${String(sec).padStart(2,'0')}`;
   };
+  const icon = (path, size = 16) => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    for (const [k, v] of Object.entries({
+      viewBox: '0 0 24 24', width: size, height: size, fill: 'none',
+      stroke: 'currentColor', 'stroke-width': 2, 'aria-hidden': 'true',
+    })) svg.setAttribute(k, v);
+    svg.innerHTML = path;
+    return svg;
+  };
+  // Artwork that falls back to `fallback` when Roon can't serve the image.
+  const artwork = (key, size, fallback, attrs = {}) => {
+    if (!key) return fallback();
+    const img = el('img', { src: imgUrl(key, size, size), alt: '', ...attrs });
+    img.addEventListener('error', () => img.replaceWith(fallback()), { once: true });
+    return img;
+  };
+  const initial = (title) => (title || '?').slice(0, 1);
   const imgUrl = (key, w = 200, h = 200) => key ? `/api/image/${encodeURIComponent(key)}?width=${w}&height=${h}` : null;
 
   async function api(path, body = null, method = body ? 'POST' : 'GET') {
@@ -74,11 +97,32 @@
     }
     const r = await fetch(path, opts);
     if (!r.ok) {
-      let msg = r.statusText;
+      let msg = r.status >= 500 ? 'Roon didn’t respond. Check that the Core is running.' : r.statusText;
       try { msg = (await r.json()).detail || msg; } catch {}
       throw new Error(msg);
     }
     return r.headers.get('content-type')?.includes('json') ? r.json() : null;
+  }
+
+  // Fire a control request and tell the user if it didn't work.
+  async function act(path, body, failure) {
+    try {
+      await api(path, body);
+      return true;
+    } catch {
+      toast(failure, true);
+      return false;
+    }
+  }
+
+  let toastTimer = null;
+  function toast(msg, isError = false) {
+    const t = $('#toast');
+    t.textContent = msg;
+    t.classList.toggle('error', isError);
+    t.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), isError ? 5000 : 2200);
   }
 
   // ============== websocket ==============
@@ -88,6 +132,7 @@
 
     ws.addEventListener('open', () => {
       clearTimeout(wsReconnectTimer);
+      $('#offline-banner').classList.add('hidden');
     });
     ws.addEventListener('message', (ev) => {
       let msg;
@@ -96,6 +141,7 @@
     });
     ws.addEventListener('close', () => {
       ws = null;
+      $('#offline-banner').classList.remove('hidden');
       wsReconnectTimer = setTimeout(connectWS, 1500);
     });
     ws.addEventListener('error', () => { try { ws.close(); } catch {} });
@@ -115,19 +161,28 @@
           hideSetupModal();
           // If we never loaded the browse view, do it now.
           if (!state.currentList) navigateRoot('browse');
+          fetchQueue();
         }
         break;
       case 'state':
         state.zones = msg.zones || state.zones;
         state.outputs = msg.outputs || state.outputs;
-        ensureSelectedZone();
-        renderZones();
-        renderPlayer();
+        if (!state.connected) {
+          // The Core finished connecting after this page was opened.
+          onConnected();
+          break;
+        }
+        {
+          const before = state.selectedZoneId;
+          ensureSelectedZone();
+          renderZones();
+          renderPlayer();
+          if (state.selectedZoneId !== before) fetchQueue();
+        }
         break;
       case 'queue':
         if (msg.zone_id === state.selectedZoneId) {
           state.queue = msg.items || [];
-          state.queueZoneId = msg.zone_id;
           renderQueue();
         }
         break;
@@ -141,22 +196,50 @@
     state.selectedZoneId = (playing || state.zones[0])?.zone_id || null;
   }
 
+  function selectZone(zoneId) {
+    state.selectedZoneId = zoneId;
+    state.queue = [];
+    renderZones();
+    renderPlayer();
+    renderQueue();
+    fetchQueue();
+  }
+
+  function onConnected() {
+    state.connected = true;
+    hideSetupModal();
+    ensureSelectedZone();
+    renderZones();
+    renderPlayer();
+    fetchQueue();
+    navigateRoot('browse');
+  }
+
   // ============== setup modal ==============
-  function showSetupModal() { $('#setup-modal').classList.remove('hidden'); }
-  function hideSetupModal() { $('#setup-modal').classList.add('hidden'); }
+  function showSetupModal() {
+    if (!$('#setup-modal').classList.contains('hidden')) return;
+    $('#setup-modal').classList.remove('hidden');
+    $('#app').inert = true;
+    $('#discover-btn').focus();
+  }
+  function hideSetupModal() {
+    $('#setup-modal').classList.add('hidden');
+    $('#app').inert = false;
+  }
 
   async function discoverCores() {
     const status = $('#discover-status');
     const out = $('#discover-results');
     status.textContent = 'Searching the local network…';
     out.innerHTML = '';
+    $('#discover-btn').disabled = true;
     try {
       const r = await api('/api/discover');
       if (!r.servers.length) {
-        status.textContent = 'No Roon Cores found. Use manual entry below.';
+        status.textContent = 'No Roon Cores found. Enter the address below.';
         return;
       }
-      status.textContent = `Found ${r.servers.length} core(s).`;
+      status.textContent = r.servers.length === 1 ? 'Found 1 Core.' : `Found ${r.servers.length} Cores.`;
       r.servers.forEach(s => {
         const row = el('div', { class: 'core' },
           el('span', {}, `${s.host}:${s.port}`),
@@ -166,24 +249,31 @@
       });
     } catch (e) {
       status.textContent = 'Discovery failed: ' + e.message;
+    } finally {
+      $('#discover-btn').disabled = false;
     }
   }
 
   async function connectTo(host, port) {
     const err = $('#setup-error');
-    err.textContent = `Connecting to ${host}:${port}… If this is the first time, look in Roon → Settings → Extensions and click Enable. This can take ~30s.`;
+    const progress = $('#setup-progress');
+    const buttons = $$('#setup-modal button');
+    err.textContent = '';
+    progress.textContent = `Connecting to ${host}:${port}. The first time, click Enable in Roon → Settings → Extensions. This can take about 30 seconds.`;
+    buttons.forEach(b => { b.disabled = true; });
     try {
       await api('/api/connect', { host, port: Number(port) });
-      err.textContent = '';
-      hideSetupModal();
-      // Refresh data
-      const z = await api('/api/zones');
-      state.zones = z.zones; state.outputs = z.outputs; state.connected = true;
-      ensureSelectedZone();
-      renderZones(); renderPlayer();
-      navigateRoot('browse');
+      // The server also pushes a state message, which may have got here first.
+      if (!state.connected) {
+        const z = await api('/api/zones');
+        state.zones = z.zones; state.outputs = z.outputs;
+        onConnected();
+      }
     } catch (e) {
       err.textContent = e.message;
+    } finally {
+      progress.textContent = '';
+      buttons.forEach(b => { b.disabled = false; });
     }
   }
 
@@ -191,38 +281,58 @@
   function selectedZone() { return state.zones.find(z => z.zone_id === state.selectedZoneId); }
 
   function renderZones() {
-    // Sidebar zone rail
+    // Player zone-picker label
+    $('#zone-picker-name').textContent = selectedZone()?.display_name || 'No zone';
+
+    // Roon pushes state every second while playing. Only rebuild the rail when
+    // something visible changed, so hover and keyboard focus survive.
+    const rows = state.zones.map(z => ({
+      id: z.zone_id,
+      name: z.display_name || 'Zone',
+      state: z.state || 'stopped',
+      line: zoneLine(z),
+      active: z.zone_id === state.selectedZoneId,
+    }));
+    const signature = JSON.stringify(rows);
+    if (signature === zonesSignature) return;
+    zonesSignature = signature;
+
     const list = $('#zone-rail-list');
+    const focusedZone = list.contains(document.activeElement) ? document.activeElement.dataset.zone : null;
     list.innerHTML = '';
-    state.zones.forEach(z => {
-      const card = el('div', {
-        class: `zone-card ${z.state || ''} ${z.zone_id === state.selectedZoneId ? 'active' : ''}`,
-        onclick: () => { state.selectedZoneId = z.zone_id; state.queue = []; renderZones(); renderPlayer(); fetchQueueIfNeeded(); }
+    if (!rows.length) list.appendChild(el('div', { class: 'zone-empty' }, 'No zones available'));
+    rows.forEach(z => {
+      const card = el('button', {
+        type: 'button',
+        class: `zone-card ${z.state} ${z.active ? 'active' : ''}`,
+        'aria-pressed': String(z.active),
+        dataset: { zone: z.id },
+        onclick: () => selectZone(z.id),
       },
-        el('div', { class: 'zc-name' }, z.display_name || 'Zone'),
-        el('div', { class: 'zc-state' },
+        el('span', { class: 'zc-name' }, z.name),
+        el('span', { class: 'zc-state' },
           el('span', { class: 'dot' }),
-          z.now_playing?.three_line?.line1 ? z.now_playing.three_line.line1 : (z.state || 'stopped')
+          el('span', { class: 'zc-line' }, z.line)
         )
       );
       list.appendChild(card);
+      if (z.id === focusedZone) card.focus({ preventScroll: true });
     });
+  }
 
-    // Player zone-picker label
-    const z = selectedZone();
-    $('#zone-picker-name').textContent = z?.display_name || 'No zone';
+  function zoneLine(z) {
+    const s = z.state || 'stopped';
+    return z.now_playing?.three_line?.line1 || s[0].toUpperCase() + s.slice(1);
   }
 
   function renderPlayer() {
     const z = selectedZone();
     const np = z?.now_playing;
     const cover = $('#player-cover');
-    cover.innerHTML = '';
-    const imgKey = np?.image_key;
-    if (imgKey) {
-      cover.appendChild(el('img', { src: imgUrl(imgKey, 128, 128), alt: '' }));
-    } else {
-      cover.appendChild(el('div', { class: 'cover-fallback' }, '♪'));
+    const imgKey = np?.image_key || '';
+    if (cover.dataset.key !== imgKey) {
+      cover.dataset.key = imgKey;
+      cover.replaceChildren(artwork(imgKey, 128, () => el('div', { class: 'cover-fallback' }, '♪')));
     }
 
     $('#np-title').textContent = np?.three_line?.line1 || np?.one_line?.line1 || 'Nothing playing';
@@ -230,8 +340,14 @@
     $('#np-album').textContent = np?.three_line?.line3 || '';
     $('#np-album-sep').style.display = (np?.three_line?.line2 && np?.three_line?.line3) ? '' : 'none';
 
+    $('#np-title').title = np ? $('#np-title').textContent : '';
+    $('.np-sub').title = [np?.three_line?.line2, np?.three_line?.line3].filter(Boolean).join(' · ');
+
     // Play / pause icon swap
     const playing = z?.state === 'playing';
+    document.title = playing && np ? `${$('#np-title').textContent} · Roon` : 'Roon Web';
+    $('#play-btn').title = playing ? 'Pause' : 'Play';
+    $('#play-btn').setAttribute('aria-label', playing ? 'Pause' : 'Play');
     $('#play-icon').innerHTML = playing
       ? '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>'
       : '<path d="M8 5v14l11-7z"/>';
@@ -242,12 +358,20 @@
     $('#play-btn').disabled = !(z?.is_play_allowed || z?.is_pause_allowed);
     $('#seek-bar').disabled = !z?.is_seek_allowed;
 
+    $('#shuffle-btn').disabled = !z;
+    $('#repeat-btn').disabled = !z;
+
     // Shuffle / repeat indicators
-    $('#shuffle-btn').classList.toggle('active', !!z?.settings?.shuffle);
+    const shuffle = !!z?.settings?.shuffle;
+    $('#shuffle-btn').classList.toggle('active', shuffle);
+    $('#shuffle-btn').setAttribute('aria-pressed', String(shuffle));
     const loop = z?.settings?.loop;
     const repeatBtn = $('#repeat-btn');
-    repeatBtn.classList.toggle('active', loop && loop !== 'disabled');
+    repeatBtn.classList.toggle('active', !!loop && loop !== 'disabled');
     repeatBtn.classList.toggle('one', loop === 'loop_one');
+    const repeatLabel = loop === 'loop_one' ? 'Repeat: one' : loop === 'loop' ? 'Repeat: all' : 'Repeat: off';
+    repeatBtn.title = repeatLabel;
+    repeatBtn.setAttribute('aria-label', repeatLabel);
 
     // Seek/scrubber
     const length = np?.length || 0;
@@ -259,19 +383,32 @@
       bar.max = length || 100;
       bar.value = seek || 0;
       bar.style.setProperty('--val', length ? `${(seek / length) * 100}%` : '0%');
+      setSeekText(seek, length);
     }
-    $('#time-now').textContent = fmtTime(seek);
     $('#time-total').textContent = fmtTime(length);
 
-    // Volume from primary output
+    // Volume from primary output. The bar is always 0–100, which is what the
+    // server expects; Roon outputs may use dB or their own range.
     const out = z?.outputs?.[0];
     const vol = out?.volume;
-    if (vol && !state.volumeDragging) {
-      const bar = $('#volume-bar');
-      const min = vol.min ?? 0, max = vol.max ?? 100;
-      bar.min = min; bar.max = max; bar.value = vol.value ?? min;
-      const pct = max > min ? ((vol.value - min) / (max - min)) * 100 : 0;
-      bar.style.setProperty('--val', `${pct}%`);
+    const hasLevel = !!vol && vol.max > vol.min;
+    $('#volume').classList.toggle('hidden', !vol);
+    const volBar = $('#volume-bar');
+    volBar.classList.toggle('hidden', !hasLevel);
+    if (vol) {
+      const muted = !!vol.is_muted;
+      const muteBtn = $('#mute-btn');
+      muteBtn.classList.toggle('muted', muted);
+      muteBtn.title = muted ? 'Unmute' : 'Mute';
+      muteBtn.setAttribute('aria-label', `${muted ? 'Unmute' : 'Mute'} ${out.display_name || 'output'}`);
+      $('#volume').classList.toggle('is-muted', muted);
+    }
+    if (hasLevel && !state.volumeDragging) {
+      const pct = Math.round((((vol.value ?? vol.min) - vol.min) / (vol.max - vol.min)) * 100);
+      volBar.value = pct;
+      volBar.style.setProperty('--val', `${pct}%`);
+      volBar.title = `${out.display_name || 'Volume'}: ${pct}%`;
+      volBar.setAttribute('aria-label', `${out.display_name || 'Output'} volume`);
     }
 
     // Tick the local seek if playing
@@ -284,78 +421,105 @@
           const bar = $('#seek-bar');
           bar.value = cur;
           bar.style.setProperty('--val', `${(cur / length) * 100}%`);
+          setSeekText(cur, length);
         }
-        $('#time-now').textContent = fmtTime(cur);
       }, 500);
     }
   }
 
+  function setSeekText(seconds, length) {
+    $('#time-now').textContent = fmtTime(seconds);
+    $('#seek-bar').setAttribute('aria-valuetext', `${fmtTime(seconds)} of ${fmtTime(length)}`);
+  }
+
   // ============== zone picker menu ==============
-  function toggleZonePicker() {
+  function setZonePicker(open) {
     const menu = $('#zone-picker-menu');
-    if (menu.classList.contains('hidden')) {
-      buildZonePickerMenu();
-      menu.classList.remove('hidden');
-      setTimeout(() => document.addEventListener('click', closeZonePickerOnOutside), 0);
-    } else {
-      menu.classList.add('hidden');
-    }
+    if (open) buildZonePickerMenu();
+    menu.classList.toggle('hidden', !open);
+    $('#zone-picker-btn').setAttribute('aria-expanded', String(open));
+    if (open) menu.querySelector('button')?.focus();
   }
-  function closeZonePickerOnOutside(ev) {
-    if (!ev.target.closest('.zone-picker')) {
-      $('#zone-picker-menu').classList.add('hidden');
-      document.removeEventListener('click', closeZonePickerOnOutside);
-    }
-  }
+  function zonePickerOpen() { return !$('#zone-picker-menu').classList.contains('hidden'); }
   function buildZonePickerMenu() {
     const menu = $('#zone-picker-menu');
+    const done = () => { setZonePicker(false); $('#zone-picker-btn').focus(); };
     menu.innerHTML = '';
+    if (!state.zones.length) {
+      menu.appendChild(el('div', { class: 'zp-section' }, 'No zones available'));
+      return;
+    }
     menu.appendChild(el('div', { class: 'zp-section' }, 'Switch zone'));
     state.zones.forEach(z => {
-      const item = el('div', {
-        class: `zp-item ${z.zone_id === state.selectedZoneId ? 'active' : ''}`,
-        onclick: () => { state.selectedZoneId = z.zone_id; state.queue = []; renderZones(); renderPlayer(); fetchQueueIfNeeded(); $('#zone-picker-menu').classList.add('hidden'); }
+      const active = z.zone_id === state.selectedZoneId;
+      menu.appendChild(el('button', {
+        type: 'button',
+        class: `zp-item ${active ? 'active' : ''}`,
+        'aria-pressed': String(active),
+        onclick: () => { selectZone(z.zone_id); done(); }
       },
-        el('div', {}, z.display_name),
-        el('div', { class: 'zp-state' }, z.now_playing?.three_line?.line1 || (z.state || 'idle'))
-      );
-      menu.appendChild(item);
+        el('span', { class: 'zp-name' }, z.display_name || 'Zone'),
+        el('span', { class: 'zp-state' }, zoneLine(z))
+      ));
     });
-    if (state.zones.length > 1 && state.selectedZoneId) {
-      menu.appendChild(el('div', { class: 'zp-section' }, 'Transfer playback to'));
+    if (state.zones.length > 1 && selectedZone()?.now_playing) {
+      menu.appendChild(el('div', { class: 'zp-section' }, 'Move playback to'));
       state.zones.filter(z => z.zone_id !== state.selectedZoneId).forEach(z => {
-        const item = el('div', {
+        menu.appendChild(el('button', {
+          type: 'button',
           class: 'zp-item',
-          onclick: async () => { await api(`/api/zones/${state.selectedZoneId}/transfer`, { to_zone_id: z.zone_id }); $('#zone-picker-menu').classList.add('hidden'); }
-        }, '→ ' + z.display_name);
-        menu.appendChild(item);
+          onclick: async () => {
+            const from = state.selectedZoneId;
+            done();
+            if (await act(`/api/zones/${from}/transfer`, { to_zone_id: z.zone_id }, `Couldn’t move playback to ${z.display_name}.`)) {
+              selectZone(z.zone_id);
+            }
+          }
+        }, el('span', { class: 'zp-name' }, z.display_name || 'Zone')));
       });
     }
+    // The sidebar's group button isn't shown on small screens.
+    menu.appendChild(el('button', {
+      type: 'button',
+      class: 'zp-item zp-group',
+      onclick: () => { done(); openGroupSheet(); }
+    }, el('span', { class: 'zp-name' }, 'Group outputs…')));
   }
 
   // ============== browse / navigation ==============
-  async function navigateRoot(hierarchy) {
+  async function navigateRoot(hierarchy, input) {
+    const token = ++navToken;
+    clearTimeout(searchTimer);
+    if (hierarchy !== 'search') $('#search-input').value = '';
     state.currentHierarchy = hierarchy;
     state.currentSessionKey = `s_${hierarchy}_${Date.now()}`;
     state.breadcrumbs = [];
+    highlightNav(hierarchy);
     setLoading();
     try {
       const r = await api('/api/browse', {
-        hierarchy, session_key: state.currentSessionKey, pop_all: true,
+        hierarchy, session_key: state.currentSessionKey, pop_all: true, input,
         zone_or_output_id: state.selectedZoneId || undefined,
       });
-      if (r.is_error) { renderError(r.message || 'Browse error'); return; }
-      await loadCurrent();
-    } catch (e) { renderError(e.message); }
-    highlightNav(hierarchy);
+      if (token !== navToken) return;
+      if (r.is_error) throw new Error(r.message || 'Roon returned an error.');
+      await loadCurrent(token);
+    } catch (e) {
+      if (token === navToken) renderError(e.message, () => navigateRoot(hierarchy, input));
+    }
   }
 
-  async function loadCurrent() {
-    const r = await api('/api/browse/load', {
+  function loadPage(offset) {
+    return api('/api/browse/load', {
       hierarchy: state.currentHierarchy,
       session_key: state.currentSessionKey,
-      offset: 0, count: 200,
+      offset, count: PAGE_SIZE,
     });
+  }
+
+  async function loadCurrent(token) {
+    const r = await loadPage(0);
+    if (token !== navToken) return;
     state.currentList = r.list;
     state.currentItems = r.items || [];
     if (state.currentList?.title) {
@@ -368,6 +532,13 @@
 
   async function selectItem(item) {
     // Send the item key. Server returns either a new list, an action_list, or executes immediately.
+    const token = ++navToken;
+    const from = state.breadcrumbs[state.breadcrumbs.length - 1];
+    if (from) from.scroll = $('#content').scrollTop;
+    const reload = async () => {
+      await loadCurrent(token);
+      if (token === navToken) $('#content').scrollTop = from?.scroll || 0;
+    };
     setLoading();
     try {
       const r = await api('/api/browse', {
@@ -376,68 +547,91 @@
         item_key: item.item_key,
         zone_or_output_id: state.selectedZoneId || undefined,
       });
-      if (r.is_error) { renderError(r.message || 'Action failed'); return; }
-      if (r.action === 'list') {
+      if (token !== navToken) return;
+      if (r.is_error) {
+        await reload();
+        toast(r.message || `Couldn’t open ${item.title || 'that item'}.`, true);
+      } else if (r.action === 'list') {
         state.breadcrumbs.push({ title: item.title || '...' });
-        await loadCurrent();
-      } else if (r.action === 'message') {
-        // Re-render previous list with a small toast
-        await loadCurrent();
-        flashStatus(r.message || 'OK');
-      } else if (r.action === 'replace_item' || r.action === 'remove_item') {
-        await loadCurrent();
-      } else if (r.action === 'none') {
-        // Nothing more to do — refresh
-        await loadCurrent();
-        flashStatus('Done');
+        await loadCurrent(token);
       } else {
-        // Default: try loading again
-        await loadCurrent();
+        // 'message', 'none', 'replace_item', 'remove_item': stay on this list
+        await reload();
+        if (r.action === 'message') toast(r.message || 'Done');
+        else if (r.action === 'none') toast(item.title ? `${item.title}: done` : 'Done');
       }
-    } catch (e) { renderError(e.message); }
-  }
-
-  async function navigateBack() {
-    if (state.breadcrumbs.length <= 1) return;
-    state.breadcrumbs.pop();
-    setLoading();
-    try {
-      await api('/api/browse', {
-        hierarchy: state.currentHierarchy,
-        session_key: state.currentSessionKey,
-        pop_levels: 1,
-        zone_or_output_id: state.selectedZoneId || undefined,
-      });
-      await loadCurrent();
-    } catch (e) { renderError(e.message); }
-  }
-
-  function setLoading() {
-    $('#content').innerHTML = '';
-    $('#content').appendChild(el('div', { class: 'loading' },
-      el('span', { class: 'dot' }), el('span', { class: 'dot' }), el('span', { class: 'dot' })));
-  }
-
-  function renderError(msg) {
-    $('#content').innerHTML = '';
-    $('#content').appendChild(el('div', { class: 'empty' },
-      el('div', { class: 'em-title' }, 'Something went wrong'),
-      el('div', {}, msg || 'Unknown error')
-    ));
-  }
-
-  function flashStatus(msg) {
-    // Tiny feedback: append a transient line to the list header
-    const hdr = $('#content .list-header .count');
-    if (hdr) {
-      const prev = hdr.textContent;
-      hdr.textContent = msg;
-      setTimeout(() => { hdr.textContent = prev; }, 1500);
+    } catch {
+      if (token !== navToken) return;
+      renderError('Roon didn’t respond. Check that the Core is running.', () => navigateRoot(state.currentHierarchy, state.currentHierarchy === 'search' ? $('#search-input').value.trim() : undefined));
     }
   }
 
+  async function popTo(index) {
+    const levels = state.breadcrumbs.length - 1 - index;
+    if (index < 0 || levels < 1) return;
+    const token = ++navToken;
+    setLoading();
+    try {
+      const r = await api('/api/browse', {
+        hierarchy: state.currentHierarchy,
+        session_key: state.currentSessionKey,
+        pop_levels: levels,
+        zone_or_output_id: state.selectedZoneId || undefined,
+      });
+      if (token !== navToken) return;
+      if (r.is_error) throw new Error(r.message || 'Roon returned an error.');
+      state.breadcrumbs.length = index + 1;
+      await loadCurrent(token);
+      if (token === navToken) $('#content').scrollTop = state.breadcrumbs[index]?.scroll || 0;
+    } catch (e) {
+      if (token === navToken) renderError(e.message, () => navigateRoot(state.currentHierarchy, state.currentHierarchy === 'search' ? $('#search-input').value.trim() : undefined));
+    }
+  }
+
+  function setLoading() {
+    // Keep the old list on screen briefly so quick loads don't flash.
+    const c = $('#content');
+    c.inert = true;
+    c.setAttribute('aria-busy', 'true');
+    loadMoreObserver?.disconnect();
+    clearTimeout(loadingTimer);
+    loadingTimer = setTimeout(() => {
+      c.replaceChildren(el('div', { class: 'loading', role: 'status', 'aria-label': 'Loading' },
+        el('span', { class: 'dot' }), el('span', { class: 'dot' }), el('span', { class: 'dot' })));
+    }, 250);
+  }
+
+  // Swap in finished content, moving focus to its heading if focus was lost with the old view.
+  function showContent(...nodes) {
+    clearTimeout(loadingTimer);
+    const c = $('#content');
+    c.inert = false;
+    c.removeAttribute('aria-busy');
+    c.replaceChildren(...nodes);
+    c.scrollTop = 0;
+    if (document.activeElement === document.body || !document.activeElement) {
+      c.querySelector('[tabindex="-1"]')?.focus({ preventScroll: true });
+    }
+  }
+
+  function renderError(msg, retry) {
+    renderBreadcrumbs();
+    showContent(el('div', { class: 'empty', role: 'alert' },
+      el('h1', { class: 'em-title', tabindex: '-1' }, 'Couldn’t load this page'),
+      el('div', {}, msg || 'Unknown error'),
+      retry ? el('button', { type: 'button', class: 'primary-btn', onclick: retry }, 'Try again') : null
+    ));
+  }
+
   function highlightNav(hierarchy) {
-    $$('.nav-item').forEach(b => b.classList.toggle('active', b.dataset.hierarchy === hierarchy));
+    $$('.nav-item').forEach(b => {
+      const active = b.dataset.hierarchy === hierarchy;
+      b.classList.toggle('active', active);
+      if (active) {
+        b.setAttribute('aria-current', 'page');
+        b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      } else b.removeAttribute('aria-current');
+    });
   }
 
   function renderBreadcrumbs() {
@@ -446,21 +640,11 @@
     state.breadcrumbs.forEach((b, i) => {
       if (i > 0) bc.appendChild(el('span', { class: 'sep' }, '/'));
       const last = i === state.breadcrumbs.length - 1;
-      const btn = el('button', {
+      const btn = el(last ? 'span' : 'button', {
         class: `crumb ${last ? 'last' : ''}`,
-        onclick: last ? null : async () => {
-          const stepsBack = state.breadcrumbs.length - 1 - i;
-          for (let n = 0; n < stepsBack; n++) state.breadcrumbs.pop();
-          setLoading();
-          try {
-            await api('/api/browse', {
-              hierarchy: state.currentHierarchy,
-              session_key: state.currentSessionKey,
-              pop_levels: stepsBack,
-            });
-            await loadCurrent();
-          } catch (e) { renderError(e.message); }
-        }
+        title: b.title,
+        'aria-current': last ? 'page' : null,
+        onclick: last ? null : () => popTo(i),
       }, b.title || '...');
       bc.appendChild(btn);
     });
@@ -469,133 +653,177 @@
 
   function renderBrowse() {
     renderBreadcrumbs();
-    const c = $('#content'); c.innerHTML = '';
 
     const title = state.currentList?.title || state.breadcrumbs[state.breadcrumbs.length - 1]?.title || '';
     const subtitle = state.currentList?.subtitle || '';
-    const count = state.currentItems.length;
+    const items = state.currentItems;
+    const total = Math.max(state.currentList?.count || 0, items.length);
 
-    c.appendChild(el('div', { class: 'list-header' },
-      el('h1', {}, title || ''),
-      el('div', { class: 'count' }, `${count} item${count === 1 ? '' : 's'}${subtitle ? ' · ' + subtitle : ''}`)
-    ));
+    const header = el('div', { class: 'list-header' },
+      el('div', { class: 'list-heading' },
+        el('h1', { tabindex: '-1' }, title),
+        subtitle ? el('div', { class: 'list-sub' }, subtitle) : null
+      ),
+      total ? el('div', { class: 'count' }, `${total.toLocaleString()} item${total === 1 ? '' : 's'}`) : null
+    );
 
-    if (count === 0) {
-      c.appendChild(el('div', { class: 'empty' },
-        el('div', { class: 'em-title' }, 'Nothing here'),
-        el('div', {}, 'This list is empty.')
+    if (!items.length) {
+      const query = state.currentHierarchy === 'search' && state.breadcrumbs.length <= 1 ? $('#search-input').value.trim() : '';
+      showContent(header, el('div', { class: 'empty' },
+        el('div', { class: 'em-title' }, query ? `No results for “${query}”` : 'Nothing here yet'),
+        el('div', {}, query ? 'Check the spelling, or try an artist or album name.' : 'Anything you add in Roon will show up here.')
       ));
       return;
     }
 
     // Heuristic: tile grid for items that have artwork (albums/artists), row list otherwise.
-    const withArt = state.currentItems.filter(i => i.image_key).length;
-    const tileMode = withArt >= Math.max(4, count * 0.5);
+    const withArt = items.filter(i => i.image_key).length;
+    state.tileMode = withArt >= Math.max(4, items.length * 0.5);
+    const container = el('div', {
+      class: state.tileMode ? 'tile-grid' : `row-list ${withArt ? '' : 'no-art'}`,
+    });
+    appendItems(container, items);
+    showContent(header, container);
+    if (items.length < total) watchForMore(container, total);
+  }
 
-    if (tileMode) {
-      const grid = el('div', { class: 'tile-grid' });
-      state.currentItems.forEach(item => grid.appendChild(renderTile(item)));
-      c.appendChild(grid);
-    } else {
-      const list = el('div', { class: 'row-list' });
-      state.currentItems.forEach(item => list.appendChild(renderRow(item)));
-      c.appendChild(list);
-    }
+  function appendItems(container, items) {
+    container.append(...items.map(state.tileMode ? renderTile : renderRow));
+  }
+
+  // Load the next page when the end of the list comes into view.
+  function watchForMore(container, total) {
+    const token = navToken;
+    const sentinel = el('div', { class: 'load-more' }, 'Loading more…');
+    container.after(sentinel);
+    loadMoreObserver?.disconnect();
+    let busy = false;
+    const more = async () => {
+      if (busy || token !== navToken) return;
+      busy = true;
+      try {
+        const r = await loadPage(state.currentItems.length);
+        if (token !== navToken) return;
+        const items = r.items || [];
+        state.currentItems.push(...items);
+        appendItems(container, items);
+        busy = false;
+        if (!items.length || state.currentItems.length >= total) {
+          loadMoreObserver.disconnect();
+          sentinel.remove();
+        } else {
+          // Re-observe so it fires again if the sentinel is still in view.
+          loadMoreObserver.unobserve(sentinel);
+          loadMoreObserver.observe(sentinel);
+        }
+      } catch {
+        if (token !== navToken) return;
+        loadMoreObserver.disconnect();
+        sentinel.replaceChildren(el('button', {
+          type: 'button',
+          class: 'ghost-btn',
+          onclick: () => { sentinel.remove(); watchForMore(container, total); }
+        }, 'Couldn’t load more. Try again'));
+      }
+    };
+    loadMoreObserver = new IntersectionObserver(
+      (entries) => { if (entries.some(e => e.isIntersecting)) more(); },
+      { root: $('#content'), rootMargin: '600px' }
+    );
+    loadMoreObserver.observe(sentinel);
   }
 
   function renderTile(item) {
-    const art = el('div', { class: 'tile-art' });
-    if (item.image_key) {
-      art.appendChild(el('img', { src: imgUrl(item.image_key, 320, 320), loading: 'lazy', alt: '' }));
-    } else {
-      art.appendChild(el('div', { class: 'placeholder' }, (item.title || '?').slice(0, 1)));
-    }
-    art.appendChild(el('div', { class: 'play-overlay' },
-      el('span', { style: 'transform: translateX(1px)' }, '▶')));
-
-    return el('div', {
+    const placeholder = () => el('span', { class: 'placeholder', 'aria-hidden': 'true' }, initial(item.title));
+    return el('button', {
+      type: 'button',
       class: 'tile',
+      title: [item.title, item.subtitle].filter(Boolean).join(' · '),
+      disabled: item.item_key ? null : '',
       onclick: () => selectItem(item),
     },
-      art,
-      el('div', { class: 'tile-title' }, item.title || ''),
-      item.subtitle ? el('div', { class: 'tile-sub' }, item.subtitle) : null
+      el('span', { class: 'tile-art' }, artwork(item.image_key, 320, placeholder, { loading: 'lazy' })),
+      el('span', { class: 'tile-title' }, item.title || ''),
+      item.subtitle ? el('span', { class: 'tile-sub' }, item.subtitle) : null
     );
   }
 
   function renderRow(item) {
-    const left = item.image_key
-      ? el('img', { class: 'row-art', src: imgUrl(item.image_key, 96, 96), loading: 'lazy', alt: '' })
-      : el('div', { class: 'row-art-ph' }, (item.title || '?').slice(0, 1));
-    return el('div', {
+    if (item.hint === 'header' || !item.item_key) {
+      return el('div', { class: 'row-heading' }, item.title || '');
+    }
+    const placeholder = () => el('span', { class: 'row-art-ph', 'aria-hidden': 'true' }, initial(item.title));
+    const trailing = item.hint === 'list' ? icon('<path d="M9 18l6-6-6-6"/>')
+      : item.hint === 'action_list' ? icon('<path stroke-width="3" stroke-linecap="round" d="M5 12h.01M12 12h.01M19 12h.01"/>')
+      : null;
+    return el('button', {
+      type: 'button',
       class: 'row',
       onclick: () => selectItem(item),
     },
-      left,
-      el('div', {},
-        el('div', { class: 'row-title' }, item.title || ''),
-        item.subtitle ? el('div', { class: 'row-sub' }, item.subtitle) : null
+      artwork(item.image_key, 96, placeholder, { class: 'row-art', loading: 'lazy' }),
+      el('span', { class: 'row-text' },
+        el('span', { class: 'row-title' }, item.title || ''),
+        item.subtitle ? el('span', { class: 'row-sub' }, item.subtitle) : null
       ),
-      item.hint ? el('div', { class: 'row-hint' }, item.hint) : el('div')
+      el('span', { class: 'row-hint' }, trailing)
     );
   }
 
   // ============== queue ==============
-  async function fetchQueueIfNeeded() {
-    // The server pushes queue updates via the queue callback; this is a no-op now.
-    // Roon's queue subscription is per-zone and is registered on connect for all zones.
-    state.queue = [];
-    state.queueZoneId = state.selectedZoneId;
-    renderQueue();
+  async function fetchQueue() {
+    // Later changes are pushed over the WebSocket; this gets the starting point.
+    const zoneId = state.selectedZoneId;
+    if (!zoneId) { state.queue = []; renderQueue(); return; }
+    try {
+      const r = await api(`/api/zones/${zoneId}/queue`);
+      if (zoneId !== state.selectedZoneId) return;
+      state.queue = r.items || [];
+      renderQueue();
+    } catch { /* the next queue push will fill it in */ }
   }
 
   function renderQueue() {
     const list = $('#queue-list');
     list.innerHTML = '';
     if (!state.queue.length) {
-      list.appendChild(el('div', { class: 'empty', style: 'padding: 30px; font-size: 13px;' }, 'Queue is empty for this zone.'));
+      list.appendChild(el('div', { class: 'queue-empty' }, 'Nothing queued in this zone. Pick an album or track to start.'));
       return;
     }
     state.queue.forEach(item => {
       const row = el('div', { class: 'queue-item' },
-        item.image_key
-          ? el('img', { src: imgUrl(item.image_key, 96, 96), loading: 'lazy', alt: '' })
-          : el('div', { class: 'row-art-ph' }, (item.title || '?').slice(0, 1)),
+        artwork(item.image_key, 96, () => el('div', { class: 'row-art-ph', 'aria-hidden': 'true' }, initial(item.title)), { loading: 'lazy' }),
         el('div', { style: 'min-width: 0;' },
           el('div', { class: 'qi-title' }, item.title || ''),
           el('div', { class: 'qi-sub' }, [item.line2, item.line3].filter(Boolean).join(' · '))
-        )
+        ),
+        item.length ? el('div', { class: 'qi-time' }, fmtTime(item.length)) : null
       );
       list.appendChild(row);
     });
   }
 
-  function toggleQueue() {
-    $('#queue-panel').classList.toggle('hidden');
+  function queueOpen() { return $('#queue-panel').classList.contains('open'); }
+  function setQueueOpen(open) {
+    const panel = $('#queue-panel');
+    panel.classList.toggle('open', open);
+    panel.inert = !open;
+    $('#queue-btn').classList.toggle('active', open);
+    $('#queue-btn').setAttribute('aria-expanded', String(open));
+    (open ? $('#queue-close') : $('#queue-btn')).focus();
   }
 
   // ============== search ==============
   let searchTimer = null;
   function onSearchInput(value) {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(async () => {
-      const v = (value || '').trim();
-      if (!v) return;
-      // Roon search is its own hierarchy that takes a string `input`
-      state.currentHierarchy = 'search';
-      state.currentSessionKey = `s_search_${Date.now()}`;
-      state.breadcrumbs = [];
-      setLoading();
-      try {
-        await api('/api/browse', {
-          hierarchy: 'search', session_key: state.currentSessionKey,
-          pop_all: true, input: v,
-          zone_or_output_id: state.selectedZoneId || undefined,
-        });
-        await loadCurrent();
-      } catch (e) { renderError(e.message); }
-      highlightNav('search');
-    }, 350);
+    searchTimer = setTimeout(() => runSearch(value), 350);
+  }
+  function runSearch(value) {
+    clearTimeout(searchTimer);
+    const v = (value || '').trim();
+    // Roon search is its own hierarchy that takes a string `input`
+    if (v) navigateRoot('search', v);
   }
 
   // ============== events: transport, etc. ==============
@@ -604,24 +832,31 @@
     $('#nav').addEventListener('click', (ev) => {
       const b = ev.target.closest('.nav-item');
       if (!b) return;
+      if (b.dataset.hierarchy === 'search') {
+        // Roon's search needs a term, so start in the search box.
+        $('#search-input').focus();
+        $('#search-input').select();
+        return;
+      }
       navigateRoot(b.dataset.hierarchy);
     });
 
     // Topbar
-    $('#back-btn').addEventListener('click', navigateBack);
+    $('#back-btn').addEventListener('click', () => popTo(state.breadcrumbs.length - 2));
     $('#search-input').addEventListener('input', (ev) => onSearchInput(ev.target.value));
+    $('#search-input').addEventListener('keydown', (ev) => { if (ev.key === 'Enter') runSearch(ev.target.value); });
 
     // Transport
     $('#play-btn').addEventListener('click', () => {
       if (!state.selectedZoneId) return;
-      api(`/api/zones/${state.selectedZoneId}/control`, { action: 'playpause' });
+      act(`/api/zones/${state.selectedZoneId}/control`, { action: 'playpause' }, 'Couldn’t change playback.');
     });
-    $('#prev-btn').addEventListener('click', () => state.selectedZoneId && api(`/api/zones/${state.selectedZoneId}/control`, { action: 'previous' }));
-    $('#next-btn').addEventListener('click', () => state.selectedZoneId && api(`/api/zones/${state.selectedZoneId}/control`, { action: 'next' }));
+    $('#prev-btn').addEventListener('click', () => state.selectedZoneId && act(`/api/zones/${state.selectedZoneId}/control`, { action: 'previous' }, 'Couldn’t skip back.'));
+    $('#next-btn').addEventListener('click', () => state.selectedZoneId && act(`/api/zones/${state.selectedZoneId}/control`, { action: 'next' }, 'Couldn’t skip ahead.'));
     $('#shuffle-btn').addEventListener('click', () => {
       const z = selectedZone(); if (!z) return;
       const next = !z.settings?.shuffle;
-      api(`/api/zones/${state.selectedZoneId}/shuffle`, { on: next });
+      act(`/api/zones/${state.selectedZoneId}/shuffle`, { on: next }, 'Couldn’t change shuffle.');
     });
     $('#repeat-btn').addEventListener('click', () => {
       const z = selectedZone(); if (!z) return;
@@ -630,100 +865,117 @@
       const nextMode = cur === 'disabled' ? 'loop'
                      : cur === 'loop' ? 'loop_one'
                      : 'disabled';
-      api(`/api/zones/${state.selectedZoneId}/repeat`, { mode: nextMode });
+      act(`/api/zones/${state.selectedZoneId}/repeat`, { mode: nextMode }, 'Couldn’t change repeat.');
     });
 
-    // Seek bar
-    const seekBar = $('#seek-bar');
-    seekBar.addEventListener('mousedown', () => state.seekDragging = true);
-    seekBar.addEventListener('touchstart', () => state.seekDragging = true, { passive: true });
-    seekBar.addEventListener('input', () => {
-      const v = Number(seekBar.value);
-      const max = Number(seekBar.max) || 1;
-      seekBar.style.setProperty('--val', `${(v / max) * 100}%`);
-      $('#time-now').textContent = fmtTime(v);
-    });
-    const commitSeek = () => {
-      if (!state.seekDragging) return;
-      state.seekDragging = false;
-      const v = Number(seekBar.value);
-      if (state.selectedZoneId) api(`/api/zones/${state.selectedZoneId}/seek`, { seconds: v });
+    // Seek and volume bars. `input` fires while dragging, `change` once the
+    // value is settled, for mouse, touch and keyboard alike.
+    const bindRange = (bar, dragKey, onInput, onCommit) => {
+      const release = () => setTimeout(() => { state[dragKey] = false; }, 0);
+      bar.addEventListener('pointerdown', () => { state[dragKey] = true; });
+      bar.addEventListener('input', () => {
+        state[dragKey] = true;
+        const v = Number(bar.value);
+        bar.style.setProperty('--val', `${(v / (Number(bar.max) || 1)) * 100}%`);
+        onInput(v);
+      });
+      bar.addEventListener('change', () => { state[dragKey] = false; onCommit(Number(bar.value)); });
+      // `change` doesn't fire if the bar is let go where it started.
+      ['pointerup', 'pointercancel', 'touchend', 'blur'].forEach(t => bar.addEventListener(t, release));
     };
-    seekBar.addEventListener('change', commitSeek);
-    seekBar.addEventListener('mouseup', commitSeek);
-    seekBar.addEventListener('touchend', commitSeek);
 
-    // Volume bar
-    const volBar = $('#volume-bar');
-    volBar.addEventListener('mousedown', () => state.volumeDragging = true);
-    volBar.addEventListener('touchstart', () => state.volumeDragging = true, { passive: true });
-    volBar.addEventListener('input', () => {
-      const v = Number(volBar.value);
-      const min = Number(volBar.min) || 0, max = Number(volBar.max) || 100;
-      volBar.style.setProperty('--val', `${((v - min) / (max - min)) * 100}%`);
+    bindRange($('#seek-bar'), 'seekDragging',
+      (v) => setSeekText(v, Number($('#seek-bar').max)),
+      (v) => {
+        state.seekPosition = v;
+        state.seekUpdatedAt = performance.now();
+        if (state.selectedZoneId) act(`/api/zones/${state.selectedZoneId}/seek`, { seconds: Math.round(v) }, 'Couldn’t seek in this track.');
+      });
+
+    bindRange($('#volume-bar'), 'volumeDragging', () => {}, (v) => {
+      const out = selectedZone()?.outputs?.[0];
+      if (out) act(`/api/outputs/${out.output_id}/volume`, { value: v }, 'Couldn’t change the volume.');
     });
-    const commitVol = () => {
-      if (!state.volumeDragging) return;
-      state.volumeDragging = false;
-      const z = selectedZone();
-      const out = z?.outputs?.[0];
-      if (out) api(`/api/outputs/${out.output_id}/volume`, { value: Number(volBar.value) });
-    };
-    volBar.addEventListener('change', commitVol);
-    volBar.addEventListener('mouseup', commitVol);
-    volBar.addEventListener('touchend', commitVol);
+    $('#mute-btn').addEventListener('click', () => {
+      const out = selectedZone()?.outputs?.[0];
+      if (out) act(`/api/outputs/${out.output_id}/mute`, { mute: !out.volume?.is_muted }, 'Couldn’t change mute.');
+    });
 
     // Zone picker / queue
-    $('#zone-picker-btn').addEventListener('click', toggleZonePicker);
-    $('#queue-btn').addEventListener('click', toggleQueue);
-    $('#queue-close').addEventListener('click', toggleQueue);
+    $('#zone-picker-btn').addEventListener('click', () => setZonePicker(!zonePickerOpen()));
+    document.addEventListener('click', (ev) => {
+      if (zonePickerOpen() && !ev.target.closest('.zone-picker')) setZonePicker(false);
+    });
+    $('#queue-btn').addEventListener('click', () => setQueueOpen(!queueOpen()));
+    $('#queue-close').addEventListener('click', () => setQueueOpen(false));
+
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Escape') return;
+      if (!$('#action-sheet').classList.contains('hidden')) closeSheet();
+      else if (zonePickerOpen()) { setZonePicker(false); $('#zone-picker-btn').focus(); }
+      else if (queueOpen()) setQueueOpen(false);
+    });
 
     // Setup modal
     $('#discover-btn').addEventListener('click', discoverCores);
-    $('#manual-connect').addEventListener('click', () => {
+    $('#manual-form').addEventListener('submit', (ev) => {
+      ev.preventDefault();
       const host = $('#manual-host').value.trim();
       const port = $('#manual-port').value.trim() || '9100';
-      if (!host) { $('#setup-error').textContent = 'Host is required.'; return; }
+      if (!host) { $('#setup-error').textContent = 'Enter the Core’s host name or IP address.'; $('#manual-host').focus(); return; }
       connectTo(host, port);
     });
 
     // Action sheet cancel
-    $('#action-sheet-cancel').addEventListener('click', () => $('#action-sheet').classList.add('hidden'));
+    $('#action-sheet-cancel').addEventListener('click', closeSheet);
+    $('#action-sheet').addEventListener('click', (ev) => { if (ev.target === ev.currentTarget) closeSheet(); });
 
     // Group button (basic ungrouped — opens sheet of pairs)
     $('#group-btn').addEventListener('click', openGroupSheet);
   }
 
+  function openSheet() {
+    sheetReturnFocus = document.activeElement;
+    $('#action-sheet').classList.remove('hidden');
+    $('#app').inert = true;
+    $('#action-sheet button').focus();
+  }
+  function closeSheet() {
+    $('#action-sheet').classList.add('hidden');
+    $('#app').inert = false;
+    sheetReturnFocus?.focus();
+  }
+
   function openGroupSheet() {
     // Small sheet that lets you group/ungroup outputs of the current zone.
-    const sheet = $('#action-sheet');
     const list = $('#action-sheet-list');
-    $('#action-sheet-title').textContent = 'Group / ungroup outputs';
-    list.innerHTML = '';
-
     const z = selectedZone();
     const myOuts = z?.outputs || [];
-    if (!myOuts.length) {
-      list.appendChild(el('div', { style: 'color: var(--text-muted); padding: 12px;' }, 'No outputs in this zone.'));
-    } else if (myOuts.length > 1) {
-      list.appendChild(el('button', {
-        onclick: async () => { await api('/api/ungroup', { output_ids: myOuts.map(o => o.output_id) }); sheet.classList.add('hidden'); }
-      }, 'Ungroup all outputs in this zone'));
+    $('#action-sheet-title').textContent = z ? `Group ${z.display_name}` : 'Group outputs';
+    list.innerHTML = '';
+
+    const option = (label, path, ids, failure) => list.appendChild(el('button', {
+      type: 'button',
+      onclick: () => { closeSheet(); act(path, { output_ids: ids }, failure); }
+    }, label));
+
+    if (myOuts.length > 1) {
+      option('Ungroup all outputs in this zone', '/api/ungroup', myOuts.map(o => o.output_id), 'Couldn’t ungroup these outputs.');
     }
 
-    // Find groupable outputs
-    const candidates = state.outputs.filter(o => !myOuts.find(x => x.output_id === o.output_id));
-    if (candidates.length) list.appendChild(el('div', { class: 'zp-section' }, 'Group with…'));
-    candidates.forEach(o => {
-      list.appendChild(el('button', {
-        onclick: async () => {
-          const ids = [...myOuts.map(x => x.output_id), o.output_id];
-          await api('/api/group', { output_ids: ids });
-          sheet.classList.add('hidden');
-        }
-      }, o.display_name));
-    });
-    sheet.classList.remove('hidden');
+    // Only offer outputs Roon says can join this one.
+    const groupable = state.outputs.find(o => o.output_id === myOuts[0]?.output_id)?.can_group_with_output_ids;
+    const candidates = !myOuts.length ? [] : state.outputs.filter(o =>
+      !myOuts.find(x => x.output_id === o.output_id) &&
+      (!Array.isArray(groupable) || groupable.includes(o.output_id)));
+    if (candidates.length) list.appendChild(el('div', { class: 'zp-section' }, 'Add an output'));
+    candidates.forEach(o => option(o.display_name || 'Output', '/api/group',
+      [...myOuts.map(x => x.output_id), o.output_id], `Couldn’t group with ${o.display_name}.`));
+
+    if (!candidates.length) {
+      list.appendChild(el('div', { class: 'sheet-note' }, 'No other outputs can be grouped with this zone.'));
+    }
+    openSheet();
   }
 
   // ============== boot ==============

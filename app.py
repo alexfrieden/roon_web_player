@@ -148,6 +148,11 @@ async def zones():
     }
 
 
+@app.get("/api/zones/{zone_id}/queue")
+async def queue(zone_id: str):
+    return {"items": [serialize_queue_item(i) for i in roon_manager.get_queue(zone_id)]}
+
+
 @app.post("/api/zones/{zone_id}/control")
 async def control(zone_id: str, req: ControlRequest):
     roon_manager.control(zone_id, req.action)

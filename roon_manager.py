@@ -134,6 +134,8 @@ class RoonManager:
         # Subscribe to queue updates for whatever zones are already known.
         # Roon's queue API is per-zone; new zones get subscribed in _on_state.
         self._ensure_queue_subscriptions()
+        # Tell pages that were opened before the Core was ready.
+        self._on_state("connected", [])
         log.info("Connected to Roon Core at %s:%s", host, port)
         return True
 
