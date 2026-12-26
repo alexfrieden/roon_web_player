@@ -210,9 +210,17 @@ input { font-family: inherit; }
 
 /* ============================== player ============================== */
 
-.player-cover { width: 64px; height: 64px; border-radius: 6px; overflow: hidden; background: var(--bg-elev-3); border: 1px solid var(--border); position: relative; box-shadow: var(--shadow-soft); flex-shrink: 0; }
+.player-cover { display: block; padding: 0; color: inherit; width: 64px; height: 64px; border-radius: 6px; overflow: hidden; background: var(--bg-elev-3); border: 1px solid var(--border); position: relative; box-shadow: var(--shadow-soft); flex-shrink: 0; }
 .player-cover img { width: 100%; height: 100%; display: block; object-fit: cover; }
 .player-cover .cover-fallback { position: absolute; inset: 0; display: grid; place-items: center; color: var(--text-dim); font-family: var(--display); font-size: 28px; }
+.cover-art { display: block; width: 100%; height: 100%; }
+.cover-toggle { position: absolute; left: 3px; bottom: 3px; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 4px; background: rgba(13,12,10,0.72); color: var(--text); transition: color 0.12s, background-color 0.12s; }
+.player-cover:hover .cover-toggle { background: var(--accent); color: #1a1308; }
+.player-cover:disabled .cover-toggle, .cover-toggle .shrink, .large-cover .cover-toggle .grow { display: none; }
+.large-cover .cover-toggle .shrink { display: inline; }
+.large-cover .cover-toggle { left: 8px; bottom: 8px; width: 28px; height: 28px; border-radius: var(--rad-sm); }
+.large-cover .cover-toggle svg { width: 16px; height: 16px; }
+.large-cover .player-cover .cover-fallback { font-size: 72px; }
 
 .player-meta { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .np-title { font-family: var(--display); font-weight: 500; font-size: 16px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -362,6 +370,19 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border-radius
   .volume { width: 120px; }
 }
 
+/* Enlarged album art: it fills the foot of the sidebar, above the player. */
+@media (min-width: 881px) {
+  .large-cover .player-cover { position: fixed; left: 0; bottom: var(--player-h); width: 240px; height: 240px; border-width: 1px 1px 0 0; border-radius: 0; box-shadow: none; }
+  .large-cover .player-cover:focus-visible { outline-offset: -3px; }
+  .large-cover .sidebar { padding-bottom: 240px; }
+  .large-cover .player { grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, 1fr); }
+}
+/* No room for the zone list as well, so grouping moves to the zone picker. */
+@media (min-width: 881px) and (max-height: 820px) {
+  .large-cover .zone-rail { display: none; }
+  .large-cover .zone-picker-menu .zp-group { display: block; border-top: 1px solid var(--border); border-radius: 0; margin-top: 6px; }
+}
+
 /* Phones and small tablets: the library becomes a strip along the top, and the
    player stacks into rows so nothing has to be hidden. */
 @media (max-width: 880px) {
@@ -405,6 +426,17 @@ input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border-radius
   .player-controls, .player-right { display: contents; }
   .player-cover { grid-area: cover; width: 44px; height: 44px; }
   .player-meta { grid-area: meta; gap: 2px; }
+
+  /* Enlarged album art: a row of its own at the top of the player. */
+  .large-cover { --cover: min(240px, 30vh); --player-h: calc(162px + var(--cover) + env(safe-area-inset-bottom)); }
+  .large-cover .player {
+    grid-template-areas:
+      "cover cover cover cover"
+      "meta meta zone queue"
+      "scrub scrub scrub scrub"
+      "keys keys keys keys";
+  }
+  .large-cover .player-cover { width: var(--cover); height: var(--cover); justify-self: center; }
   .zone-picker { grid-area: zone; }
   .zone-picker-btn { height: 40px; max-width: 120px; }
   .zone-icon { display: block; flex-shrink: 0; }
