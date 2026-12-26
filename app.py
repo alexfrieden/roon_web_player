@@ -7,18 +7,25 @@ Run:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from contextlib import asynccontextmanager
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, Response
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
+from image_cache import ImageCache, ImageError, media_type
+from roon_core import CoreError
 from roon_manager import (
+    DEFAULT_PORT,
+    IMAGE_DIR,
     roon_manager,
     serialize_output,
     serialize_queue_item,
@@ -29,34 +36,75 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("roon-web")
 
 
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+AUTOCONNECT_RETRY = 15  # seconds
+
+images = ImageCache(IMAGE_DIR)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    loop = asyncio.get_running_loop()
-    roon_manager.attach_loop(loop)
-    # Try auto-connect in the background — don't block startup if Core isn't reachable.
-    asyncio.create_task(_background_autoconnect())
+    roon_manager.attach_loop(asyncio.get_running_loop())
+    await images.start()
+    # Auto-connect in the background — don't block startup if Core isn't reachable.
+    task = asyncio.create_task(_background_autoconnect())
     yield
+    task.cancel()
+    roon_manager.stop()
+    await images.stop()
 
 
 async def _background_autoconnect():
-    try:
-        loop = asyncio.get_running_loop()
-        ok = await loop.run_in_executor(None, roon_manager.auto_connect)
-        log.info("Auto-connect result: %s", ok)
-    except Exception:
-        log.exception("auto-connect failed")
+    # Keep trying, so it doesn't matter whether the Core or this app starts first.
+    while roon_manager.core_state == "none":
+        try:
+            ok = await asyncio.to_thread(roon_manager.auto_connect)
+            log.info("Auto-connect result: %s", ok)
+        except Exception:
+            log.exception("auto-connect failed")
+        await asyncio.sleep(AUTOCONNECT_RETRY)
+
+
+class CachedStaticFiles(StaticFiles):
+    """Versioned links (?v=…) are kept for good. Anything else is rechecked."""
+
+    async def get_response(self, path, scope):
+        r = await super().get_response(path, scope)
+        versioned = b"v=" in scope.get("query_string", b"")
+        if r.status_code in (200, 304):
+            r.headers["Cache-Control"] = (
+                "public, max-age=31536000, immutable" if versioned else "no-cache"
+            )
+        return r
+
+
+@lru_cache(maxsize=32)
+def _digest(path: Path, mtime_ns: int) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:10]
+
+
+def asset(name: str) -> str:
+    path = STATIC_DIR / name
+    return f"/static/{name}?v={_digest(path, path.stat().st_mtime_ns)}"
 
 
 app = FastAPI(lifespan=lifespan, title="Roon Web Interface")
-app.mount("/static", StaticFiles(directory="static"), name="static")
-templates = Jinja2Templates(directory="templates")
+app.mount("/static", CachedStaticFiles(directory=STATIC_DIR), name="static")
+templates = Jinja2Templates(directory=BASE_DIR / "templates")
+templates.env.globals["asset"] = asset
+
+
+@app.exception_handler(CoreError)
+async def core_error(request: Request, exc: CoreError):
+    return JSONResponse({"detail": str(exc)}, status_code=exc.status)
 
 
 # =============================== schemas =================================
 
 class ConnectRequest(BaseModel):
     host: str
-    port: int = 9100
+    port: int = DEFAULT_PORT
 
 
 class ControlRequest(BaseModel):
@@ -114,7 +162,7 @@ class LoadRequest(BaseModel):
 
 @app.get("/api/status")
 async def status():
-    return {"connected": roon_manager.connected}
+    return {"connected": roon_manager.connected, "core": roon_manager.core_state}
 
 
 @app.get("/api/discover")
@@ -131,7 +179,7 @@ async def connect(req: ConnectRequest):
     if not ok:
         raise HTTPException(
             502,
-            "Could not connect. If this is the first time, open Roon → Settings → Extensions and Enable 'Roon Web Interface', then retry.",
+            "Could not connect. Check the address and port. If this is the first time, open Roon → Settings → Extensions, Enable 'Roon Web Interface', then retry.",
         )
     return {"connected": True}
 
@@ -153,56 +201,59 @@ async def queue(zone_id: str):
     return {"items": [serialize_queue_item(i) for i in roon_manager.get_queue(zone_id)]}
 
 
+# These wait for Roon's answer, so they are plain functions: FastAPI runs those
+# in worker threads and the rest of the app stays responsive.
+
 @app.post("/api/zones/{zone_id}/control")
-async def control(zone_id: str, req: ControlRequest):
+def control(zone_id: str, req: ControlRequest):
     roon_manager.control(zone_id, req.action)
     return {"ok": True}
 
 
 @app.post("/api/zones/{zone_id}/seek")
-async def seek(zone_id: str, req: SeekRequest):
+def seek(zone_id: str, req: SeekRequest):
     roon_manager.seek(zone_id, req.seconds)
     return {"ok": True}
 
 
 @app.post("/api/zones/{zone_id}/shuffle")
-async def shuffle(zone_id: str, req: BoolRequest):
+def shuffle(zone_id: str, req: BoolRequest):
     roon_manager.shuffle(zone_id, req.on)
     return {"ok": True}
 
 
 @app.post("/api/zones/{zone_id}/repeat")
-async def repeat(zone_id: str, req: RepeatRequest):
+def repeat(zone_id: str, req: RepeatRequest):
     roon_manager.repeat(zone_id, req.mode)
     return {"ok": True}
 
 
 @app.post("/api/zones/{zone_id}/transfer")
-async def transfer(zone_id: str, req: TransferRequest):
+def transfer(zone_id: str, req: TransferRequest):
     roon_manager.transfer_zone(zone_id, req.to_zone_id)
     return {"ok": True}
 
 
 @app.post("/api/outputs/{output_id}/volume")
-async def volume(output_id: str, req: VolumeRequest):
+def volume(output_id: str, req: VolumeRequest):
     roon_manager.set_volume(output_id, req.value)
     return {"ok": True}
 
 
 @app.post("/api/outputs/{output_id}/mute")
-async def mute(output_id: str, req: MuteRequest):
+def mute(output_id: str, req: MuteRequest):
     roon_manager.mute(output_id, req.mute)
     return {"ok": True}
 
 
 @app.post("/api/group")
-async def group(req: GroupRequest):
+def group(req: GroupRequest):
     roon_manager.group_outputs(req.output_ids)
     return {"ok": True}
 
 
 @app.post("/api/ungroup")
-async def ungroup(req: GroupRequest):
+def ungroup(req: GroupRequest):
     roon_manager.ungroup_outputs(req.output_ids)
     return {"ok": True}
 
@@ -311,22 +362,27 @@ async def browse_load(req: LoadRequest):
 # =============================== image proxy =============================
 
 @app.get("/api/image/{image_key}")
-async def image(image_key: str, width: int = 400, height: int = 400):
-    if not roon_manager.connected:
-        raise HTTPException(503, "Not connected to Roon")
+async def image(
+    image_key: str,
+    width: int = Query(400, ge=1, le=2000),
+    height: int = Query(400, ge=1, le=2000),
+):
+    failed = {"Cache-Control": "no-store"}
     url = roon_manager.image_url(image_key, width=width, height=height)
-    if not url:
-        raise HTTPException(404, "Image unavailable")
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(url)
-            return Response(
-                content=r.content,
-                media_type=r.headers.get("content-type", "image/jpeg"),
-                headers={"Cache-Control": "public, max-age=86400"},
-            )
-    except Exception as e:
-        raise HTTPException(502, f"Image fetch failed: {e}")
+        data = await images.get(image_key, width, height, url)
+    except ImageError as e:
+        raise HTTPException(404 if e.status == 404 else 502, "Image unavailable", failed)
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"Image fetch failed: {e}", failed)
+    if not data:
+        raise HTTPException(503, "Not connected to Roon", failed)
+    # A key always means the same picture, so browsers can keep it.
+    return Response(
+        content=data,
+        media_type=media_type(data),
+        headers={"Cache-Control": "public, max-age=2592000, immutable"},
+    )
 
 
 # =============================== websocket ===============================
@@ -370,7 +426,7 @@ async def websocket_endpoint(ws: WebSocket):
         # initial snapshot
         await ws.send_json({
             "type": "init",
-            "connected": roon_manager.connected,
+            "core": roon_manager.core_state,
             "zones": [serialize_zone(z) for z in roon_manager.get_zones().values()],
             "outputs": [serialize_output(o) for o in roon_manager.get_outputs().values()],
         })
@@ -391,4 +447,4 @@ async def websocket_endpoint(ws: WebSocket):
 
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
-    return templates.TemplateResponse(request, "index.html")
+    return templates.TemplateResponse(request, "index.html", headers={"Cache-Control": "no-cache"})

@@ -99,7 +99,8 @@ The interesting bits:
 
 - **Image proxy.** `roon.get_image()` returns a URL on the Roon Core (which
   isn't necessarily reachable from the browser if you're proxying this app).
-  `/api/image/{key}` fetches and re-serves with a 1-day cache header.
+  `/api/image/{key}` fetches each cover once, keeps it in `image_cache/` (up to 500 MB, next to the
+  token file) and lets browsers keep it for 30 days.
 
 ## Running it as a service
 

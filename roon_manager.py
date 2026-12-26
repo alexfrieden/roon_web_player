@@ -13,10 +13,13 @@ import json
 import logging
 import os
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import quote
 
-from roonapi import RoonApi, RoonDiscovery
+from roonapi import RoonDiscovery
+
+from roon_core import CoreRejected, CoreUnavailable, RoonCore
 
 log = logging.getLogger(__name__)
 
@@ -32,17 +35,21 @@ APPINFO = {
 DATA_DIR = Path(os.environ.get("ROON_WEB_DATA", ".")).resolve()
 TOKEN_FILE = DATA_DIR / "roon_token.txt"
 CORE_FILE = DATA_DIR / "roon_core.json"
+IMAGE_DIR = DATA_DIR / "image_cache"
+DEFAULT_PORT = 9330
 
 Listener = Callable[[dict], Awaitable[None]]
 
 
 class RoonManager:
     def __init__(self) -> None:
-        self.roon: Optional[RoonApi] = None
+        self.roon: Optional[RoonCore] = None
         self.event_loop: Optional[asyncio.AbstractEventLoop] = None
         self._listeners: list[Listener] = []
         self._lock = Lock()
-        self._connect_error: Optional[str] = None
+        self._connecting = Lock()   # one connection attempt at a time
+        self._cancel_attempt = Event()
+        self._stopping = False
         # Per-zone queue caches (zone_or_output_id -> list[dict]).
         # Roon's queue subscription is per-zone, and roonapi has no built-in
         # caching, so we maintain it ourselves.
@@ -116,51 +123,116 @@ class RoonManager:
             except Exception:
                 pass
 
-    def connect(self, host: str, port: int = 9100) -> bool:
-        token = self._read_token()
+    def connect(self, host: str, port: int = DEFAULT_PORT) -> bool:
+        """Connect to a Core someone picked, giving up on any automatic attempt."""
+        self._cancel_attempt.set()
+        with self._connecting:
+            self._cancel_attempt.clear()
+            return self._connect(host, port)
+
+    def _connect(self, host: str, port: int) -> bool:
+        core: Optional[RoonCore] = None
         try:
-            self.roon = RoonApi(APPINFO, token, host, port, blocking_init=True)
+            core = RoonCore(
+                APPINFO, self._read_token(), host, port,
+                on_lost=self._on_lost,
+                on_registered=self._on_registered,
+                cancelled=self._cancel_attempt,
+            )
         except Exception as e:
-            log.exception("Roon connection failed")
-            self._connect_error = str(e)
-            self.roon = None
+            log.warning("Connecting to %s:%s failed: %s", host, port, e)
+        if core is None or not core.live:
+            if core:
+                core.stop()
+            log.warning("No Roon Core connected at %s:%s", host, port)
             return False
 
-        if self.roon.token:
-            self._save_token(self.roon.token)
-            self._save_core(host, port)
+        old, self.roon = self.roon, core
+        if old:
+            old.stop()
+        self._save_token(core.token)
+        self._save_core(host, port)
 
-        self.roon.register_state_callback(self._on_state)
-        # Subscribe to queue updates for whatever zones are already known.
-        # Roon's queue API is per-zone; new zones get subscribed in _on_state.
-        self._ensure_queue_subscriptions()
-        # Tell pages that were opened before the Core was ready.
+        self._reset_queues()
+        core.register_state_callback(self._on_state)
+        self._broadcast_connection()
+        # Subscribes to the queues, and tells pages that were opened before the
+        # Core was ready.
         self._on_state("connected", [])
         log.info("Connected to Roon Core at %s:%s", host, port)
         return True
 
     def auto_connect(self) -> bool:
+        with self._connecting:
+            if self.roon:
+                return True
+            return self._auto_connect()
+
+    def _auto_connect(self) -> bool:
+        def attempt(host: str, port: int) -> bool:
+            return not self._cancel_attempt.is_set() and self._connect(host, port)
+
         # 1. Saved core from a previous successful connection.
         core = self._read_core()
-        if core and self.connect(*core):
+        if core and attempt(*core):
             return True
         # 2. Explicit override via env var — handy on machines where multicast
         #    discovery doesn't work (VPN, multiple interfaces, etc.).
         env_host = os.environ.get("ROON_CORE_HOST")
         if env_host:
-            env_port = int(os.environ.get("ROON_CORE_PORT", "9100"))
-            if self.connect(env_host, env_port):
+            env_port = int(os.environ.get("ROON_CORE_PORT", DEFAULT_PORT))
+            if (env_host, env_port) != core and attempt(env_host, env_port):
                 return True
+        if self._cancel_attempt.is_set():
+            return False
         # 3. Multicast discovery on the LAN.
-        servers = self.discover_cores()
-        for host, port in servers:
-            if self.connect(host, port):
-                return True
-        return False
+        return any(attempt(host, int(port)) for host, port in self.discover_cores())
+
+    def stop(self) -> None:
+        self._stopping = True
+        self._cancel_attempt.set()
+        if self.roon:
+            self.roon.stop()
 
     @property
     def connected(self) -> bool:
-        return self.roon is not None
+        return self.roon is not None and self.roon.live
+
+    @property
+    def core_state(self) -> str:
+        """'connected', 'lost' (reconnecting on its own) or 'none' (needs setup)."""
+        if self.roon is None:
+            return "none"
+        return "connected" if self.roon.live else "lost"
+
+    def _core(self) -> RoonCore:
+        if not self.connected:
+            raise CoreUnavailable()
+        return self.roon
+
+    # ---- losing and regaining the Core ----------------------------------
+
+    def _broadcast_connection(self) -> None:
+        self._broadcast_threadsafe({"type": "connection", "core": self.core_state})
+
+    def _reset_queues(self) -> None:
+        self._queues = {}
+        self._queue_subscribed = set()
+
+    def _on_lost(self) -> None:
+        if self._stopping:
+            return
+        log.warning("Lost the Roon Core. Reconnecting.")
+        self._broadcast_connection()
+
+    def _on_registered(self) -> None:
+        # The first connection is handled in _connect. After that, the Core has
+        # forgotten our queue subscriptions; the zone list that follows makes
+        # _on_state subscribe again.
+        if self.roon:
+            log.info("Reconnected to the Roon Core.")
+            self._reset_queues()
+            self._broadcast_connection()
 
     # ---- callbacks (run on roonapi's worker thread) ---------------------
 
@@ -200,7 +272,9 @@ class RoonManager:
         """
         if not self.roon:
             return
-        for zone_id in list(self.get_zones().keys()):
+        zone_ids = set(self.get_zones())
+        self._queue_subscribed &= zone_ids
+        for zone_id in zone_ids:
             if zone_id in self._queue_subscribed:
                 continue
             self._queue_subscribed.add(zone_id)
@@ -256,10 +330,10 @@ class RoonManager:
     # ---- accessors -------------------------------------------------------
 
     def get_zones(self) -> dict:
-        return (self.roon.zones if self.roon else {}) or {}
+        return dict(self.roon.zones) if self.roon else {}
 
     def get_outputs(self) -> dict:
-        return (self.roon.outputs if self.roon else {}) or {}
+        return dict(self.roon.outputs) if self.roon else {}
 
     def find_zone(self, zone_id: str) -> Optional[dict]:
         return self.get_zones().get(zone_id)
@@ -268,63 +342,49 @@ class RoonManager:
         return list(self._queues.get(zone_id, []))
 
     # ---- transport / control --------------------------------------------
+    # These wait for Roon's answer and raise CoreError if it isn't a yes.
 
     def control(self, zone_id: str, action: str) -> None:
-        if self.roon:
-            self.roon.playback_control(zone_id, action)
+        self._core().playback_control(zone_id, action)
 
     def set_volume(self, output_id: str, value: int) -> None:
         # Frontend always sends 0–100. set_volume_percent translates to whatever
         # the output natively expects (dB, percent, or incremental).
-        if self.roon:
-            self.roon.set_volume_percent(output_id, int(value))
+        core = self._core()
+        if output_id not in core.outputs:
+            raise CoreRejected("That output is no longer available.")
+        core.set_volume_percent(output_id, int(value))
 
     def mute(self, output_id: str, mute: bool) -> None:
-        if self.roon:
-            self.roon.mute(output_id, bool(mute))
+        self._core().mute(output_id, bool(mute))
 
     def seek(self, zone_id: str, seconds: int) -> None:
-        if self.roon:
-            self.roon.seek(zone_id, int(seconds))
+        self._core().seek(zone_id, int(seconds))
 
     def shuffle(self, zone_id: str, on: bool) -> None:
-        if self.roon:
-            try:
-                self.roon.shuffle(zone_id, bool(on))
-            except Exception:
-                log.exception("shuffle failed")
+        self._core().shuffle(zone_id, bool(on))
 
     def repeat(self, zone_id: str, mode: str) -> None:
         # Roon's repeat parameter is a string: 'loop', 'loop_one', or 'disabled'.
-        if self.roon:
-            valid = {"loop", "loop_one", "disabled"}
-            if mode not in valid:
-                # Treat truthy/falsy as on/off for convenience
-                mode = "loop" if mode in (True, "true", "on", "all", "1") else "disabled"
-            try:
-                self.roon.repeat(zone_id, mode)
-            except Exception:
-                log.exception("repeat failed")
+        if mode not in {"loop", "loop_one", "disabled"}:
+            # Treat truthy/falsy as on/off for convenience
+            mode = "loop" if mode in (True, "true", "on", "all", "1") else "disabled"
+        self._core().repeat(zone_id, mode)
 
     def transfer_zone(self, from_zone: str, to_zone: str) -> None:
-        if self.roon:
-            self.roon.transfer_zone(from_zone, to_zone)
+        self._core().transfer_zone(from_zone, to_zone)
 
     def group_outputs(self, output_ids: list[str]) -> None:
-        if self.roon:
-            self.roon.group_outputs(output_ids)
+        self._core().group_outputs(output_ids)
 
     def ungroup_outputs(self, output_ids: list[str]) -> None:
-        if self.roon:
-            self.roon.ungroup_outputs(output_ids)
+        self._core().ungroup_outputs(output_ids)
 
     def pause_all(self) -> None:
-        if self.roon:
-            self.roon.pause_all()
+        self._core().pause_all()
 
     def standby(self, output_id: str) -> None:
-        if self.roon:
-            self.roon.standby(output_id)
+        self._core().standby(output_id)
 
     # ---- browse ----------------------------------------------------------
 
@@ -339,8 +399,7 @@ class RoonManager:
         pop_levels: Optional[int] = None,
         refresh_list: bool = False,
     ) -> Any:
-        if not self.roon:
-            return None
+        core = self._core()
         opts: dict[str, Any] = {
             "hierarchy": hierarchy,
             "multi_session_key": session_key,
@@ -357,7 +416,7 @@ class RoonManager:
             opts["pop_levels"] = pop_levels
         if refresh_list:
             opts["refresh_list"] = True
-        return self.roon.browse_browse(opts)
+        return core.browse_browse(opts)
 
     def load(
         self,
@@ -367,8 +426,7 @@ class RoonManager:
         count: int = 100,
         level: Optional[int] = None,
     ) -> Any:
-        if not self.roon:
-            return None
+        core = self._core()
         opts: dict[str, Any] = {
             "hierarchy": hierarchy,
             "multi_session_key": session_key,
@@ -377,15 +435,12 @@ class RoonManager:
         }
         if level is not None:
             opts["level"] = level
-        return self.roon.browse_load(opts)
+        return core.browse_load(opts)
 
     def image_url(self, image_key: str, width: int = 500, height: int = 500) -> Optional[str]:
-        if not self.roon or not image_key:
+        if not self.connected:
             return None
-        try:
-            return self.roon.get_image(image_key, scale="fit", width=width, height=height)
-        except Exception:
-            return None
+        return self.roon.get_image(quote(image_key, safe=""), scale="fit", width=width, height=height)
 
 
 # ----------------------------- serializers --------------------------------
