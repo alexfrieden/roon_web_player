@@ -2,8 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Roon — Web</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Roon Web</title>
+  <meta name="theme-color" content="#0d0c0a" />
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d0c0a'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23d4a574' stroke-width='2'/%3E%3Cpath d='M16 7a9 9 0 0 0 0 18z' fill='%23d4a574'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500;9..144,600;9..144,700&family=Manrope:wght@300;400;500;600;700&display=swap" rel="stylesheet">
@@ -14,11 +16,11 @@
 
     <aside class="sidebar">
       <div class="brand">
-        <span class="brand-mark">◐</span>
+        <svg class="brand-mark" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 3a9 9 0 0 0 0 18z" fill="currentColor"/></svg>
         <span class="brand-name">Roon<span class="brand-suffix"> · web</span></span>
       </div>
 
-      <nav class="nav" id="nav">
+      <nav class="nav" id="nav" aria-label="Library">
         <div class="nav-section">Library</div>
         <button class="nav-item" data-hierarchy="browse"   data-path="">Overview</button>
         <button class="nav-item" data-hierarchy="albums">Albums</button>
@@ -27,15 +29,17 @@
         <button class="nav-item" data-hierarchy="genres">Genres</button>
         <button class="nav-item" data-hierarchy="playlists">Playlists</button>
         <button class="nav-item" data-hierarchy="tags">Tags</button>
-        <button class="nav-item" data-hierarchy="internet_radio">Internet Radio</button>
+        <button class="nav-item" data-hierarchy="internet_radio">Internet radio</button>
         <div class="nav-section">Search</div>
-        <button class="nav-item" data-hierarchy="search">Search Library</button>
+        <button class="nav-item" data-hierarchy="search">Search library</button>
       </nav>
 
       <div class="zone-rail">
         <div class="zone-rail-header">
           <span>Zones</span>
-          <button class="ghost-btn" id="group-btn" title="Group / ungroup outputs">⇆</button>
+          <button class="ghost-btn" id="group-btn" title="Group outputs" aria-label="Group outputs">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 8h16M16 4l4 4-4 4M20 16H4M8 12l-4 4 4 4"/></svg>
+          </button>
         </div>
         <div id="zone-rail-list" class="zone-rail-list"></div>
       </div>
@@ -44,15 +48,15 @@
     <main class="main">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="back-btn" class="icon-btn" title="Back" disabled>
+          <button id="back-btn" class="icon-btn" title="Back" aria-label="Back" disabled>
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 18l-6-6 6-6"/></svg>
           </button>
-          <div id="breadcrumbs" class="breadcrumbs"></div>
+          <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
         </div>
         <div class="topbar-right">
           <div class="search-wrap">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
-            <input id="search-input" placeholder="Search artists, albums, tracks…" />
+            <input id="search-input" type="search" autocomplete="off" aria-label="Search library" placeholder="Search artists, albums, tracks…" />
           </div>
         </div>
       </header>
@@ -62,10 +66,10 @@
       </section>
     </main>
 
-    <aside id="queue-panel" class="queue-panel hidden" aria-hidden="true">
+    <aside id="queue-panel" class="queue-panel" aria-label="Queue" inert>
       <div class="queue-header">
-        <h3>Queue</h3>
-        <button class="icon-btn" id="queue-close">✕</button>
+        <h2>Queue</h2>
+        <button class="icon-btn" id="queue-close" title="Close queue" aria-label="Close queue"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
       <div id="queue-list" class="queue-list"></div>
     </aside>
@@ -83,42 +87,45 @@
 
       <div class="player-controls">
         <div class="transport">
-          <button class="t-btn" id="shuffle-btn" title="Shuffle">
+          <button class="t-btn" id="shuffle-btn" title="Shuffle" aria-label="Shuffle">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
           </button>
-          <button class="t-btn" id="prev-btn" title="Previous">
+          <button class="t-btn" id="prev-btn" title="Previous" aria-label="Previous">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M6 6h2v12H6zM9.5 12L20 6v12z"/></svg>
           </button>
-          <button class="t-btn t-play" id="play-btn" title="Play / pause">
+          <button class="t-btn t-play" id="play-btn" title="Play" aria-label="Play">
             <svg id="play-icon" viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
           </button>
-          <button class="t-btn" id="next-btn" title="Next">
+          <button class="t-btn" id="next-btn" title="Next" aria-label="Next">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor"><path d="M16 6h2v12h-2zM4 18l10.5-6L4 6z"/></svg>
           </button>
-          <button class="t-btn" id="repeat-btn" title="Repeat">
+          <button class="t-btn" id="repeat-btn" title="Repeat" aria-label="Repeat">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
           </button>
         </div>
         <div class="scrubber">
           <span id="time-now" class="t-time">0:00</span>
-          <input type="range" id="seek-bar" min="0" max="100" value="0" />
+          <input type="range" id="seek-bar" min="0" max="100" value="0" aria-label="Seek" />
           <span id="time-total" class="t-time">0:00</span>
         </div>
       </div>
 
       <div class="player-right">
         <div class="zone-picker">
-          <button id="zone-picker-btn" class="zone-picker-btn" title="Switch zone">
+          <button id="zone-picker-btn" class="zone-picker-btn" title="Switch zone" aria-expanded="false" aria-controls="zone-picker-menu">
+            <svg class="zone-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="2"/><circle cx="12" cy="14" r="3"/><path d="M12 7h.01"/></svg>
             <span id="zone-picker-name">No zone</span>
             <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <div id="zone-picker-menu" class="zone-picker-menu hidden"></div>
         </div>
-        <div class="volume">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
-          <input type="range" id="volume-bar" min="0" max="100" value="50" />
+        <div class="volume" id="volume">
+          <button id="mute-btn" class="t-btn" title="Mute" aria-label="Mute">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path class="vol-on" d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/><path class="vol-off" d="M16 9l6 6M22 9l-6 6"/></svg>
+          </button>
+          <input type="range" id="volume-bar" min="0" max="100" value="0" aria-label="Volume" />
         </div>
-        <button id="queue-btn" class="icon-btn" title="Queue">
+        <button id="queue-btn" class="icon-btn" title="Queue" aria-label="Queue" aria-expanded="false" aria-controls="queue-panel">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/></svg>
         </button>
       </div>
@@ -126,7 +133,7 @@
   </div>
 
   <!-- Action sheet for browse items (Play Now, Add to Queue, etc.) -->
-  <div id="action-sheet" class="action-sheet hidden" role="dialog" aria-modal="true">
+  <div id="action-sheet" class="action-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="action-sheet-title">
     <div class="action-sheet-card">
       <div id="action-sheet-title" class="action-sheet-title">Choose an action</div>
       <div id="action-sheet-list" class="action-sheet-list"></div>
@@ -135,30 +142,34 @@
   </div>
 
   <!-- Connect modal -->
-  <div id="setup-modal" class="modal hidden" role="dialog" aria-modal="true">
+  <div id="setup-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="setup-title">
     <div class="modal-card">
-      <h2 class="modal-title">Connect to your Roon Core</h2>
+      <h2 class="modal-title" id="setup-title">Connect to your Roon Core</h2>
       <p class="modal-sub">
         After your first connect, open <em>Roon → Settings → Extensions</em> on the desktop app and click <em>Enable</em> next to <strong>Roon Web Interface</strong>.
       </p>
 
       <div class="discover-row">
         <button class="primary-btn" id="discover-btn">Discover Cores</button>
-        <span class="dim small" id="discover-status"></span>
+        <span class="setup-status" id="discover-status" role="status"></span>
       </div>
       <div id="discover-results" class="discover-results"></div>
 
       <div class="manual">
         <div class="manual-title">Or enter manually</div>
-        <div class="manual-row">
-          <input id="manual-host" placeholder="Host or IP (e.g. 192.168.1.42)" />
-          <input id="manual-port" placeholder="Port" value="9100" />
-          <button class="primary-btn" id="manual-connect">Connect</button>
-        </div>
+        <form class="manual-row" id="manual-form" novalidate>
+          <input id="manual-host" aria-label="Host or IP address" autocomplete="off" placeholder="Host or IP (e.g. 192.168.1.42)" />
+          <input id="manual-port" aria-label="Port" inputmode="numeric" placeholder="Port" value="9100" />
+          <button class="primary-btn" id="manual-connect" type="submit">Connect</button>
+        </form>
       </div>
-      <div id="setup-error" class="setup-error"></div>
+      <div id="setup-progress" class="setup-status" role="status"></div>
+      <div id="setup-error" class="setup-error" role="alert"></div>
     </div>
   </div>
+
+  <div id="offline-banner" class="offline-banner hidden" role="status">Connection lost. Reconnecting…</div>
+  <div id="toast" class="toast" role="status"></div>
 
   <script src="/static/app.js"></script>
 </body>
