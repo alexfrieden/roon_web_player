@@ -26,6 +26,7 @@ from roon_core import CoreError
 from roon_manager import (
     DEFAULT_PORT,
     IMAGE_DIR,
+    plain,
     roon_manager,
     serialize_output,
     serialize_queue_item,
@@ -210,6 +211,12 @@ def control(zone_id: str, req: ControlRequest):
     return {"ok": True}
 
 
+@app.post("/api/zones/{zone_id}/queue/{queue_item_id}/play")
+def play_from_queue(zone_id: str, queue_item_id: int):
+    roon_manager.play_from_queue(zone_id, queue_item_id)
+    return {"ok": True}
+
+
 @app.post("/api/zones/{zone_id}/seek")
 def seek(zone_id: str, req: SeekRequest):
     roon_manager.seek(zone_id, req.seconds)
@@ -278,10 +285,10 @@ def _serialize_list(l: Any) -> Optional[dict]:
     if l is None:
         return None
     if isinstance(l, dict):
-        return l
+        return {**l, "title": plain(l.get("title")), "subtitle": plain(l.get("subtitle"))}
     return {
-        "title": getattr(l, "title", None),
-        "subtitle": getattr(l, "subtitle", None),
+        "title": plain(getattr(l, "title", None)),
+        "subtitle": plain(getattr(l, "subtitle", None)),
         "image_key": getattr(l, "image_key", None),
         "count": getattr(l, "count", None),
         "level": getattr(l, "level", None),
@@ -299,16 +306,16 @@ def _serialize_load(l: Any) -> dict:
     for it in items_raw:
         if isinstance(it, dict):
             items.append({
-                "title": it.get("title"),
-                "subtitle": it.get("subtitle"),
+                "title": plain(it.get("title")),
+                "subtitle": plain(it.get("subtitle")),
                 "image_key": it.get("image_key"),
                 "item_key": it.get("item_key"),
                 "hint": it.get("hint"),
             })
         else:
             items.append({
-                "title": getattr(it, "title", None),
-                "subtitle": getattr(it, "subtitle", None),
+                "title": plain(getattr(it, "title", None)),
+                "subtitle": plain(getattr(it, "subtitle", None)),
                 "image_key": getattr(it, "image_key", None),
                 "item_key": getattr(it, "item_key", None),
                 "hint": getattr(it, "hint", None),

@@ -157,6 +157,11 @@ class RoonCore(RoonApi):
         data = {"output_id": output_id, "how": method, "value": value}
         return self._request("com.roonlabs.transport:2/change_volume", data)
 
+    def play_from_here(self, zone_or_output_id: str, queue_item_id: int) -> Any:
+        # In Roon's API but not in the library.
+        data = {"zone_or_output_id": zone_or_output_id, "queue_item_id": queue_item_id}
+        return self._request("com.roonlabs.transport:2/play_from_here", data)
+
     def _request(self, command: str, data: Optional[dict] = None) -> Any:
         s = self._roonsocket
         if not s or not s.connected:

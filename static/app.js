@@ -25,11 +25,13 @@
     seekUpdatedAt: 0,
     seekDragging: false,
     volumeDragging: false,
-    breadcrumbs: [],            // [{title, hierarchy, sessionKey, popLevels}]
+    breadcrumbs: [],            // [{title, key, scroll, loaded}], one per Roon level
     currentList: null,
     currentItems: [],
     currentHierarchy: 'browse',
     currentSessionKey: 'default',
+    currentInput: undefined,    // search term
+    shown: false,               // a list is on screen, not a spinner or an error
     tileMode: false,            // current list is shown as an artwork grid
   };
 
@@ -185,15 +187,22 @@
     }
   }
 
+  const ZONE_PREF = 'roon-web.zone-output';
   function ensureSelectedZone() {
     if (state.selectedZoneId && state.zones.find(z => z.zone_id === state.selectedZoneId)) return;
-    // Prefer one that is playing
+    // Then the one chosen last time, then one that is playing. Grouping changes
+    // zone ids, so the zone is remembered by its first output.
+    let saved = null;
+    try { saved = localStorage.getItem(ZONE_PREF); } catch {}
+    const last = saved && state.zones.find(z => (z.outputs || []).some(o => o.output_id === saved));
     const playing = state.zones.find(z => z.state === 'playing');
-    state.selectedZoneId = (playing || state.zones[0])?.zone_id || null;
+    state.selectedZoneId = (last || playing || state.zones[0])?.zone_id || null;
   }
 
   function selectZone(zoneId) {
     state.selectedZoneId = zoneId;
+    const output = selectedZone()?.outputs?.[0]?.output_id;
+    try { if (output) localStorage.setItem(ZONE_PREF, output); } catch {}
     state.queue = [];
     renderZones();
     renderPlayer();
@@ -212,7 +221,7 @@
     if (core !== 'connected') return;
     fetchQueue();
     // If we never loaded the browse view, do it now.
-    if (!state.currentList) navigateRoot('browse');
+    if (!state.currentList) openFirstPage();
   }
 
   // ============== setup modal ==============
@@ -518,14 +527,61 @@
   }
 
   // ============== browse / navigation ==============
-  async function navigateRoot(hierarchy, input) {
+  // Each page is one browser history entry, and going into an item always adds
+  // exactly one. So going back a level is the same as going back in the browser.
+  // An entry holds what's needed to reopen the page in Roon's browse session.
+  function historyEntry() {
+    return {
+      roon: true,
+      hierarchy: state.currentHierarchy,
+      sessionKey: state.currentSessionKey,
+      input: state.currentInput,
+      crumbs: state.breadcrumbs,
+    };
+  }
+  function pageUrl() {
+    if (state.currentHierarchy === 'browse') return location.pathname;
+    const term = state.currentInput ? `/${encodeURIComponent(state.currentInput)}` : '';
+    return `#${state.currentHierarchy}${term}`;
+  }
+  function saveEntry(add = false) {
+    history[add ? 'pushState' : 'replaceState'](historyEntry(), '', pageUrl());
+  }
+  // Note where we are in the list before leaving it.
+  function rememberPosition() {
+    const here = state.breadcrumbs[state.breadcrumbs.length - 1];
+    if (!state.shown || !here) return;
+    here.scroll = $('#content').scrollTop;
+    here.loaded = state.currentItems.length;
+    saveEntry();
+  }
+
+  function openFromUrl() {
+    const [name, ...rest] = location.hash.slice(1).split('/');
+    const known = $$('.nav-item').some(b => b.dataset.hierarchy === name);
+    let term;
+    try { term = decodeURIComponent(rest.join('/')); } catch {}
+    if (!known || (name === 'search' && !term)) navigateRoot('browse', undefined, { replace: true });
+    else navigateRoot(name, name === 'search' ? term : undefined, { replace: true });
+  }
+
+  function openFirstPage() {
+    if (history.state?.roon) restore(history.state);
+    else openFromUrl();
+  }
+
+  async function navigateRoot(hierarchy, input, { replace = false } = {}) {
     const token = ++navToken;
     clearTimeout(searchTimer);
-    if (hierarchy !== 'search') $('#search-input').value = '';
+    rememberPosition();
+    // Reopening the same section, or typing more of a search, isn't a new page.
+    const samePage = state.breadcrumbs.length === 1 && state.currentHierarchy === hierarchy;
     state.currentHierarchy = hierarchy;
     state.currentSessionKey = `s_${hierarchy}_${Date.now()}`;
-    state.breadcrumbs = [];
-    highlightNav(hierarchy);
+    state.currentInput = input;
+    state.breadcrumbs = [{ title: '' }];
+    saveEntry(!replace && !samePage);
+    showSection();
     setLoading();
     try {
       const r = await api('/api/browse', {
@@ -536,40 +592,107 @@
       if (r.is_error) throw new Error(r.message || 'Roon returned an error.');
       await loadCurrent(token);
     } catch (e) {
-      if (token === navToken) renderError(e.message, () => navigateRoot(hierarchy, input));
+      if (token === navToken) renderError(e.message, () => navigateRoot(hierarchy, input, { replace: true }));
     }
   }
 
-  function loadPage(offset) {
+  // Reopen a page from its history entry.
+  async function restore(entry) {
+    const token = ++navToken;
+    clearTimeout(searchTimer);
+    state.currentHierarchy = entry.hierarchy;
+    state.currentSessionKey = entry.sessionKey;
+    state.currentInput = entry.input;
+    state.breadcrumbs = entry.crumbs;
+    showSection();
+    setLoading();
+    const here = state.breadcrumbs[state.breadcrumbs.length - 1];
+    try {
+      await goToLevel(state.breadcrumbs.length - 1, token);
+      if (token !== navToken) return;
+      await loadCurrent(token, here.loaded);
+      if (token === navToken) $('#content').scrollTop = here.scroll || 0;
+    } catch {
+      // Roon has forgotten this session, so start the section again.
+      if (token === navToken) navigateRoot(entry.hierarchy, entry.input, { replace: true });
+    }
+  }
+
+  // Put Roon's browse session at the level of a breadcrumb, wherever it is now.
+  async function goToLevel(target, token) {
+    let level = (await loadPage(0, 1)).list?.level;
+    if (level == null) throw new Error('Roon returned an error.');
+    const step = async (body) => {
+      const r = await api('/api/browse', {
+        hierarchy: state.currentHierarchy,
+        session_key: state.currentSessionKey,
+        zone_or_output_id: state.selectedZoneId || undefined,
+        ...body,
+      });
+      if (r.is_error || r.action !== 'list') throw new Error(r.message || 'Roon returned an error.');
+    };
+    if (token === navToken && level > target) await step({ pop_levels: level - target });
+    while (token === navToken && level < target) {
+      level += 1;
+      await step({ item_key: state.breadcrumbs[level].key });
+    }
+  }
+
+  function showSection() {
+    // Leave the box alone while it already says this, so typing a space isn't undone.
+    const term = state.currentHierarchy === 'search' ? state.currentInput || '' : '';
+    if ($('#search-input').value.trim() !== term) $('#search-input').value = term;
+    highlightNav(state.currentHierarchy);
+  }
+
+  function loadPage(offset, count = PAGE_SIZE) {
     return api('/api/browse/load', {
       hierarchy: state.currentHierarchy,
       session_key: state.currentSessionKey,
-      offset, count: PAGE_SIZE,
+      offset, count,
     });
   }
 
-  async function loadCurrent(token) {
+  // Load the current list, with at least `want` items if it has that many.
+  async function loadCurrent(token, want = 0) {
     const r = await loadPage(0);
+    const items = r.items || [];
+    while (token === navToken && items.length < Math.min(want, r.list?.count || 0)) {
+      const next = (await loadPage(items.length)).items || [];
+      if (!next.length) break;
+      items.push(...next);
+    }
     if (token !== navToken) return;
     state.currentList = r.list;
-    state.currentItems = r.items || [];
-    if (state.currentList?.title) {
-      // Update breadcrumb tail to match current list title
-      if (state.breadcrumbs.length === 0) state.breadcrumbs.push({ title: state.currentList.title });
-      else state.breadcrumbs[state.breadcrumbs.length - 1].title = state.currentList.title;
-    }
+    state.currentItems = items;
+    if (r.list?.title) state.breadcrumbs[state.breadcrumbs.length - 1].title = r.list.title;
+    saveEntry();
     renderBrowse();
+  }
+
+  // Reload the page we're on after an action, keeping the scroll position.
+  async function refreshPage(token) {
+    const here = state.breadcrumbs[state.breadcrumbs.length - 1];
+    await goToLevel(state.breadcrumbs.length - 1, token);
+    if (token !== navToken) return;
+    await loadCurrent(token, here.loaded);
+    if (token === navToken) $('#content').scrollTop = here.scroll || 0;
+  }
+
+  function doneMessage(item) {
+    const known = {
+      'Play Now': 'Playing now', 'Add Next': 'Playing next',
+      'Queue': 'Added to the queue', 'Start Radio': 'Radio started',
+    }[item.title];
+    if (known) return known;
+    if (state.currentHierarchy === 'internet_radio') return `Playing ${item.title}`;
+    return item.title ? `${item.title}: done` : 'Done';
   }
 
   async function selectItem(item) {
     // Send the item key. Server returns either a new list, an action_list, or executes immediately.
     const token = ++navToken;
-    const from = state.breadcrumbs[state.breadcrumbs.length - 1];
-    if (from) from.scroll = $('#content').scrollTop;
-    const reload = async () => {
-      await loadCurrent(token);
-      if (token === navToken) $('#content').scrollTop = from?.scroll || 0;
-    };
+    rememberPosition();
     setLoading();
     try {
       const r = await api('/api/browse', {
@@ -579,48 +702,75 @@
         zone_or_output_id: state.selectedZoneId || undefined,
       });
       if (token !== navToken) return;
+      const level = state.breadcrumbs.length - 1;
       if (r.is_error) {
-        await reload();
         toast(r.message || `Couldn’t open ${item.title || 'that item'}.`, true);
-      } else if (r.action === 'list') {
-        state.breadcrumbs.push({ title: item.title || '...' });
+        await refreshPage(token);
+      } else if (r.action === 'list' && (r.list?.level ?? level + 1) > level) {
+        state.breadcrumbs.push({ title: item.title || '...', key: item.item_key });
+        saveEntry(true);
         await loadCurrent(token);
       } else {
-        // 'message', 'none', 'replace_item', 'remove_item': stay on this list
-        await reload();
-        if (r.action === 'message') toast(r.message || 'Done');
-        else if (r.action === 'none') toast(item.title ? `${item.title}: done` : 'Done');
+        // It did something. Roon may also answer with the list we're already on.
+        toast(r.action === 'message' && r.message ? r.message : doneMessage(item));
+        // A play menu has served its purpose, so return to the album or track list.
+        if (state.currentList?.hint === 'action_list' && level > 0) history.back();
+        else await refreshPage(token);
       }
     } catch (e) {
-      if (token !== navToken) return;
-      renderError(e.message, () => navigateRoot(state.currentHierarchy, state.currentHierarchy === 'search' ? $('#search-input').value.trim() : undefined));
+      if (token === navToken) renderError(e.message, () => restore(historyEntry()));
     }
   }
 
-  async function popTo(index) {
-    const levels = state.breadcrumbs.length - 1 - index;
-    if (index < 0 || levels < 1) return;
+  // The Play button on an album or playlist: open its play menu, choose Play
+  // Now and come back, without showing the menu.
+  async function playAll(item, title) {
+    if (!state.selectedZoneId) { toast('There’s no zone to play in.', true); return; }
     const token = ++navToken;
-    setLoading();
+    rememberPosition();
+    const content = $('#content');
+    content.inert = true;
+    const open = (key) => api('/api/browse', {
+      hierarchy: state.currentHierarchy,
+      session_key: state.currentSessionKey,
+      item_key: key,
+      zone_or_output_id: state.selectedZoneId,
+    });
+    let failure = null;
     try {
-      const r = await api('/api/browse', {
-        hierarchy: state.currentHierarchy,
-        session_key: state.currentSessionKey,
-        pop_levels: levels,
-        zone_or_output_id: state.selectedZoneId || undefined,
-      });
+      const menu = await open(item.item_key);
       if (token !== navToken) return;
-      if (r.is_error) throw new Error(r.message || 'Roon returned an error.');
-      state.breadcrumbs.length = index + 1;
-      await loadCurrent(token);
-      if (token === navToken) $('#content').scrollTop = state.breadcrumbs[index]?.scroll || 0;
+      if (menu.is_error) throw new Error(menu.message);
+      if (menu.list?.hint === 'action_list') {
+        const actions = (await loadPage(0, 20)).items || [];
+        if (token !== navToken) return;
+        const play = actions.find(i => i.title === 'Play Now') || actions.find(i => i.hint === 'action');
+        if (!play) throw new Error();
+        const r = await open(play.item_key);
+        if (r.is_error) throw new Error(r.message);
+      }
     } catch (e) {
-      if (token === navToken) renderError(e.message, () => navigateRoot(state.currentHierarchy, state.currentHierarchy === 'search' ? $('#search-input').value.trim() : undefined));
+      failure = e.message || `Couldn’t play ${title}.`;
     }
+    if (token !== navToken) return;
+    toast(failure || `Playing ${title}`, !!failure);
+    try {
+      await refreshPage(token);
+    } catch (e) {
+      if (token === navToken) renderError(e.message, () => restore(historyEntry()));
+    } finally {
+      if (token === navToken) content.inert = false;
+    }
+  }
+
+  function popTo(index) {
+    const levels = state.breadcrumbs.length - 1 - index;
+    if (index >= 0 && levels > 0) history.go(-levels);
   }
 
   function setLoading() {
     // Keep the old list on screen briefly so quick loads don't flash.
+    state.shown = false;
     const c = $('#content');
     c.inert = true;
     c.setAttribute('aria-busy', 'true');
@@ -687,34 +837,54 @@
 
     const title = state.currentList?.title || state.breadcrumbs[state.breadcrumbs.length - 1]?.title || '';
     const subtitle = state.currentList?.subtitle || '';
-    const items = state.currentItems;
-    const total = Math.max(state.currentList?.count || 0, items.length);
+    const cover = state.currentList?.image_key;
+    let items = state.currentItems;
+    let total = Math.max(state.currentList?.count || 0, items.length);
 
-    const header = el('div', { class: 'list-header' },
+    // Roon says "nothing found" with a dummy item.
+    if (items.length === 1 && !items[0].hint && /^no results$/i.test(items[0].title || '')) { items = []; total = 0; }
+
+    // Albums, playlists and the like start with "Play Album", which becomes a button.
+    const isMenu = state.currentList?.hint === 'action_list';
+    const play = !isMenu && items[0]?.hint === 'action_list' && /^play /i.test(items[0].title) ? items[0] : null;
+    const listed = play ? items.slice(1) : items;
+    const count = play ? total - 1 : total;
+    const noun = play && listed.length && listed.every(i => i.hint === 'action_list') ? 'track' : 'item';
+
+    const header = el('div', { class: `list-header ${cover ? 'has-cover' : ''}` },
+      cover ? el('div', { class: 'list-cover' }, artwork(cover, 320, () => el('span', { class: 'placeholder', 'aria-hidden': 'true' }, initial(title)))) : null,
       el('div', { class: 'list-heading' },
         el('h1', { tabindex: '-1' }, title),
-        subtitle ? el('div', { class: 'list-sub' }, subtitle) : null
+        subtitle ? el('div', { class: 'list-sub' }, subtitle) : null,
+        play ? el('div', { class: 'list-actions' },
+          el('button', { type: 'button', class: 'primary-btn play-all', 'aria-label': play.title, onclick: () => playAll(play, title) },
+            icon('<path fill="currentColor" stroke="none" d="M8 5v14l11-7z"/>'), 'Play'),
+          el('button', { type: 'button', class: 'ghost-btn', onclick: () => selectItem(play) }, 'More options')
+        ) : null
       ),
-      total ? el('div', { class: 'count' }, `${total.toLocaleString()} item${total === 1 ? '' : 's'}`) : null
+      count && !isMenu ? el('div', { class: 'count' }, `${count.toLocaleString()} ${noun}${count === 1 ? '' : 's'}`) : null
     );
 
-    if (!items.length) {
-      const query = state.currentHierarchy === 'search' && state.breadcrumbs.length <= 1 ? $('#search-input').value.trim() : '';
+    if (!listed.length && !play) {
+      const query = state.currentHierarchy === 'search' && state.breadcrumbs.length <= 1 ? state.currentInput : '';
       showContent(header, el('div', { class: 'empty' },
         el('div', { class: 'em-title' }, query ? `No results for “${query}”` : 'Nothing here yet'),
         el('div', {}, query ? 'Check the spelling, or try an artist or album name.' : 'Anything you add in Roon will show up here.')
       ));
+      state.shown = true;
       return;
     }
 
-    // Heuristic: tile grid for items that have artwork (albums/artists), row list otherwise.
-    const withArt = items.filter(i => i.image_key).length;
-    state.tileMode = withArt >= Math.max(4, items.length * 0.5);
+    // Artwork grid for things you open, such as albums and artists. Tracks read better as rows.
+    const withArt = listed.filter(i => i.image_key).length;
+    const tracks = listed.filter(i => i.hint === 'action_list').length;
+    state.tileMode = withArt >= Math.max(4, listed.length * 0.5) && tracks < listed.length * 0.5;
     const container = el('div', {
       class: state.tileMode ? 'tile-grid' : `row-list ${withArt ? '' : 'no-art'}`,
     });
-    appendItems(container, items);
+    appendItems(container, listed);
     showContent(header, container);
+    state.shown = true;
     if (items.length < total) watchForMore(container, total);
   }
 
@@ -821,14 +991,25 @@
       list.appendChild(el('div', { class: 'queue-empty' }, 'Nothing queued in this zone. Pick an album or track to start.'));
       return;
     }
-    state.queue.forEach(item => {
-      const row = el('div', { class: 'queue-item' },
-        artwork(item.image_key, 96, () => el('div', { class: 'row-art-ph', 'aria-hidden': 'true' }, initial(item.title)), { loading: 'lazy' }),
-        el('div', { style: 'min-width: 0;' },
-          el('div', { class: 'qi-title' }, item.title || ''),
-          el('div', { class: 'qi-sub' }, [item.line2, item.line3].filter(Boolean).join(' · '))
+    // Roon's queue starts with the track that's on now.
+    const zone = selectedZone();
+    state.queue.forEach((item, i) => {
+      const current = i === 0 && !!zone?.now_playing;
+      const row = el(current ? 'div' : 'button', {
+        type: current ? null : 'button',
+        class: `queue-item ${current ? 'current' : ''}`,
+        'aria-current': current ? 'true' : null,
+        title: current ? null : `Play from ${item.title || 'here'}`,
+        onclick: current ? null : () => act(
+          `/api/zones/${state.selectedZoneId}/queue/${item.queue_item_id}/play`, {}, 'Couldn’t jump to that track.'),
+      },
+        artwork(item.image_key, 96, () => el('span', { class: 'row-art-ph', 'aria-hidden': 'true' }, initial(item.title)), { loading: 'lazy' }),
+        el('span', { class: 'qi-text' },
+          current ? el('span', { class: 'qi-now' }, 'Current track') : null,
+          el('span', { class: 'qi-title' }, item.title || ''),
+          el('span', { class: 'qi-sub' }, [item.line2, item.line3].filter(Boolean).join(' · '))
         ),
-        item.length ? el('div', { class: 'qi-time' }, fmtTime(item.length)) : null
+        item.length ? el('span', { class: 'qi-time' }, fmtTime(item.length)) : null
       );
       list.appendChild(row);
     });
@@ -871,6 +1052,14 @@
       }
       navigateRoot(b.dataset.hierarchy);
     });
+
+    // Browser Back and Forward, and links typed into the address bar
+    history.scrollRestoration = 'manual';
+    window.addEventListener('popstate', (ev) => {
+      if (ev.state?.roon) restore(ev.state);
+      else openFromUrl();
+    });
+    window.addEventListener('pagehide', rememberPosition);
 
     // Topbar
     $('#back-btn').addEventListener('click', () => popTo(state.breadcrumbs.length - 2));

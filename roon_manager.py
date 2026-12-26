@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from threading import Event, Lock
 from typing import Any, Awaitable, Callable, Optional
@@ -355,6 +356,9 @@ class RoonManager:
             raise CoreRejected("That output is no longer available.")
         core.set_volume_percent(output_id, int(value))
 
+    def play_from_queue(self, zone_id: str, queue_item_id: int) -> None:
+        self._core().play_from_here(zone_id, queue_item_id)
+
     def mute(self, output_id: str, mute: bool) -> None:
         self._core().mute(output_id, bool(mute))
 
@@ -445,6 +449,21 @@ class RoonManager:
 
 # ----------------------------- serializers --------------------------------
 
+def plain(text: Optional[str]) -> Optional[str]:
+    """Roon marks some names up as links, like [[191354|Dire Straits]]."""
+    return re.sub(r"\[\[\d+\|(.*?)\]\]", r"\1", text) if text else text
+
+
+def _plain_now_playing(np: Optional[dict]) -> Optional[dict]:
+    if not np:
+        return np
+    lines = {
+        k: {line: plain(text) for line, text in np[k].items()}
+        for k in ("one_line", "two_line", "three_line") if np.get(k)
+    }
+    return {**np, **lines}
+
+
 def serialize_zone(z: dict) -> dict:
     if not z:
         return {}
@@ -461,7 +480,7 @@ def serialize_zone(z: dict) -> dict:
             }
             for o in z.get("outputs", []) or []
         ],
-        "now_playing": z.get("now_playing"),
+        "now_playing": _plain_now_playing(z.get("now_playing")),
         "queue_items_remaining": z.get("queue_items_remaining"),
         "queue_time_remaining": z.get("queue_time_remaining"),
         "is_play_allowed": z.get("is_play_allowed"),
@@ -490,9 +509,9 @@ def serialize_queue_item(item: dict) -> dict:
     two = item.get("two_line") or {}
     return {
         "queue_item_id": item.get("queue_item_id"),
-        "title": three.get("line1") or two.get("line1") or one.get("line1"),
-        "line2": three.get("line2") or two.get("line2"),
-        "line3": three.get("line3"),
+        "title": plain(three.get("line1") or two.get("line1") or one.get("line1")),
+        "line2": plain(three.get("line2") or two.get("line2")),
+        "line3": plain(three.get("line3")),
         "image_key": item.get("image_key"),
         "length": item.get("length"),
     }
