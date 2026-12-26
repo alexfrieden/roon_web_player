@@ -90,7 +90,7 @@ The interesting bits:
   `browse_browse({pop_all: true, hierarchy: 'albums'})` to start, then
   `browse_load()` to page items, then `browse_browse({item_key})` to drill in or
   trigger an action. The frontend in `app.js` (`navigateRoot`, `selectItem`,
-  `navigateBack`, `loadCurrent`) implements this with a per-tab session key.
+  `restore`, `loadCurrent`) implements this with a per-tab session key.
 
 - **Threaded → async bridge.** `roonapi` invokes its `state_callback` and
   `queue_callback` on its own worker thread. `RoonManager` captures the FastAPI
@@ -131,14 +131,5 @@ WantedBy=multi-user.target
 - **Repeat modes:** the repeat button cycles `off → all → one → off`. Roon
   occasionally rejects the `loop_one` setting on grouped outputs depending on
   the source — the button will appear to revert if that happens.
-- **Action menus:** when you select an item in the browse view, Roon may return
-  an action_list (Play Now / Add Next / Add to Queue / Start Radio). The current
-  code just executes the default action returned by the server. Implementing the
-  full menu is a TODO — wire it up by reading `r.action === 'list'` with the
-  `list.hint === 'action_list'` and showing the `action-sheet` element that's
-  already in the HTML.
-- **Queue jump:** clicking a queue item is currently a no-op. The public roonapi
-  doesn't expose a `play_from_queue` primitive; jumping to an arbitrary queue
-  position requires the private API.
 - **Headers:** if you proxy this behind nginx, make sure to enable WebSocket
   upgrades on `/ws`.
