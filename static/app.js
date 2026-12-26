@@ -16,7 +16,7 @@
 
   // ============== state ==============
   const state = {
-    connected: false,
+    core: 'none',               // 'connected' | 'lost' (server is reconnecting) | 'none'
     zones: [],
     outputs: [],
     selectedZoneId: null,
@@ -132,7 +132,7 @@
 
     ws.addEventListener('open', () => {
       clearTimeout(wsReconnectTimer);
-      $('#offline-banner').classList.add('hidden');
+      renderBanner();
     });
     ws.addEventListener('message', (ev) => {
       let msg;
@@ -141,37 +141,33 @@
     });
     ws.addEventListener('close', () => {
       ws = null;
-      $('#offline-banner').classList.remove('hidden');
+      renderBanner();
       wsReconnectTimer = setTimeout(connectWS, 1500);
     });
     ws.addEventListener('error', () => { try { ws.close(); } catch {} });
   }
 
+  function renderBanner() {
+    const text = ws?.readyState !== WebSocket.OPEN ? 'Connection lost. Reconnecting…'
+      : state.core === 'lost' ? 'Roon Core disconnected. Reconnecting…'
+      : '';
+    $('#offline-banner').textContent = text;
+    $('#offline-banner').classList.toggle('hidden', !text);
+  }
+
   function handleWSMessage(msg) {
     switch (msg.type) {
       case 'init':
-        state.connected = msg.connected;
         state.zones = msg.zones || [];
         state.outputs = msg.outputs || [];
-        ensureSelectedZone();
-        renderZones();
-        renderPlayer();
-        if (!state.connected) showSetupModal();
-        else {
-          hideSetupModal();
-          // If we never loaded the browse view, do it now.
-          if (!state.currentList) navigateRoot('browse');
-          fetchQueue();
-        }
+        setCore(msg.core);
+        break;
+      case 'connection':
+        setCore(msg.core);
         break;
       case 'state':
         state.zones = msg.zones || state.zones;
         state.outputs = msg.outputs || state.outputs;
-        if (!state.connected) {
-          // The Core finished connecting after this page was opened.
-          onConnected();
-          break;
-        }
         {
           const before = state.selectedZoneId;
           ensureSelectedZone();
@@ -205,14 +201,18 @@
     fetchQueue();
   }
 
-  function onConnected() {
-    state.connected = true;
-    hideSetupModal();
+  function setCore(core) {
+    state.core = core;
+    renderBanner();
     ensureSelectedZone();
     renderZones();
     renderPlayer();
+    if (core === 'none') { showSetupModal(); return; }
+    hideSetupModal();
+    if (core !== 'connected') return;
     fetchQueue();
-    navigateRoot('browse');
+    // If we never loaded the browse view, do it now.
+    if (!state.currentList) navigateRoot('browse');
   }
 
   // ============== setup modal ==============
@@ -259,16 +259,11 @@
     const progress = $('#setup-progress');
     const buttons = $$('#setup-modal button');
     err.textContent = '';
-    progress.textContent = `Connecting to ${host}:${port}. The first time, click Enable in Roon → Settings → Extensions. This can take about 30 seconds.`;
+    progress.textContent = `Connecting to ${host}:${port}. The first time, click Enable in Roon → Settings → Extensions. You have a minute to do that.`;
     buttons.forEach(b => { b.disabled = true; });
     try {
       await api('/api/connect', { host, port: Number(port) });
-      // The server also pushes a state message, which may have got here first.
-      if (!state.connected) {
-        const z = await api('/api/zones');
-        state.zones = z.zones; state.outputs = z.outputs;
-        onConnected();
-      }
+      // The server pushes the new connection and zones over the WebSocket.
     } catch (e) {
       err.textContent = e.message;
     } finally {
@@ -560,9 +555,9 @@
         if (r.action === 'message') toast(r.message || 'Done');
         else if (r.action === 'none') toast(item.title ? `${item.title}: done` : 'Done');
       }
-    } catch {
+    } catch (e) {
       if (token !== navToken) return;
-      renderError('Roon didn’t respond. Check that the Core is running.', () => navigateRoot(state.currentHierarchy, state.currentHierarchy === 'search' ? $('#search-input').value.trim() : undefined));
+      renderError(e.message, () => navigateRoot(state.currentHierarchy, state.currentHierarchy === 'search' ? $('#search-input').value.trim() : undefined));
     }
   }
 
@@ -921,7 +916,7 @@
     $('#manual-form').addEventListener('submit', (ev) => {
       ev.preventDefault();
       const host = $('#manual-host').value.trim();
-      const port = $('#manual-port').value.trim() || '9100';
+      const port = $('#manual-port').value.trim() || '9330';
       if (!host) { $('#setup-error').textContent = 'Enter the Core’s host name or IP address.'; $('#manual-host').focus(); return; }
       connectTo(host, port);
     });
@@ -984,7 +979,7 @@
     connectWS();
     try {
       const s = await api('/api/status');
-      if (!s.connected) showSetupModal();
+      if (s.core === 'none') showSetupModal();
     } catch {
       showSetupModal();
     }

@@ -6,10 +6,7 @@
   <title>Roon Web</title>
   <meta name="theme-color" content="#0d0c0a" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d0c0a'/%3E%3Ccircle cx='16' cy='16' r='9' fill='none' stroke='%23d4a574' stroke-width='2'/%3E%3Cpath d='M16 7a9 9 0 0 0 0 18z' fill='%23d4a574'/%3E%3C/svg%3E" />
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,300;9..144,400;9..144,500;9..144,600;9..144,700&family=Manrope:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="{{ asset('styles.css') }}" />
 </head>
 <body>
   <div id="app" class="layout">
@@ -159,7 +156,7 @@
         <div class="manual-title">Or enter manually</div>
         <form class="manual-row" id="manual-form" novalidate>
           <input id="manual-host" aria-label="Host or IP address" autocomplete="off" placeholder="Host or IP (e.g. 192.168.1.42)" />
-          <input id="manual-port" aria-label="Port" inputmode="numeric" placeholder="Port" value="9100" />
+          <input id="manual-port" aria-label="Port" inputmode="numeric" placeholder="Port" value="9330" />
           <button class="primary-btn" id="manual-connect" type="submit">Connect</button>
         </form>
       </div>
@@ -171,6 +168,6 @@
   <div id="offline-banner" class="offline-banner hidden" role="status">Connection lost. Reconnecting…</div>
   <div id="toast" class="toast" role="status"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="{{ asset('app.js') }}"></script>
 </body>
 </html>
