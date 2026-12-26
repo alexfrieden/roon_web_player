@@ -320,14 +320,50 @@
     return z.now_playing?.three_line?.line1 || s[0].toUpperCase() + s.slice(1);
   }
 
+  // The cover in the player can be enlarged. Short windows have no room for
+  // that, so there it stays small, and the choice comes back with the space.
+  const COVER_PREF = 'roon-web.large-cover';
+  const shortWindow = window.matchMedia('(max-height: 599px)');
+  let largeCover = false;
+  try { largeCover = localStorage.getItem(COVER_PREF) === '1'; } catch {}
+
+  const coverIsLarge = () => largeCover && !shortWindow.matches;
+  const coverSize = () => coverIsLarge() ? 640 : 128;
+
+  function applyCoverSize() {
+    const large = coverIsLarge();
+    const label = large ? 'Shrink album art' : 'Enlarge album art';
+    const btn = $('#player-cover');
+    document.documentElement.classList.toggle('large-cover', large);
+    btn.disabled = shortWindow.matches;
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+
+    // Keep showing the small picture until the sharper one has arrived.
+    const cover = $('#cover-art');
+    const key = cover.dataset.key;
+    if (!large || !key) return;
+    const sharp = el('img', { alt: '' });
+    sharp.addEventListener('load', () => {
+      if (cover.dataset.key === key) cover.replaceChildren(sharp);
+    }, { once: true });
+    sharp.src = imgUrl(key, coverSize(), coverSize());
+  }
+
+  function toggleCoverSize() {
+    largeCover = !largeCover;
+    try { localStorage.setItem(COVER_PREF, largeCover ? '1' : '0'); } catch {}
+    applyCoverSize();
+  }
+
   function renderPlayer() {
     const z = selectedZone();
     const np = z?.now_playing;
-    const cover = $('#player-cover');
+    const cover = $('#cover-art');
     const imgKey = np?.image_key || '';
     if (cover.dataset.key !== imgKey) {
       cover.dataset.key = imgKey;
-      cover.replaceChildren(artwork(imgKey, 128, () => el('div', { class: 'cover-fallback' }, '♪')));
+      cover.replaceChildren(artwork(imgKey, coverSize(), () => el('span', { class: 'cover-fallback' }, '♪')));
     }
 
     $('#np-title').textContent = np?.three_line?.line1 || np?.one_line?.line1 || 'Nothing playing';
@@ -895,6 +931,11 @@
       const out = selectedZone()?.outputs?.[0];
       if (out) act(`/api/outputs/${out.output_id}/mute`, { mute: !out.volume?.is_muted }, 'Couldn’t change mute.');
     });
+
+    // Album art size
+    $('#player-cover').addEventListener('click', toggleCoverSize);
+    shortWindow.addEventListener('change', applyCoverSize);
+    applyCoverSize();
 
     // Zone picker / queue
     $('#zone-picker-btn').addEventListener('click', () => setZonePicker(!zonePickerOpen()));
