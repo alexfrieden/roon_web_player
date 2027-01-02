@@ -2,23 +2,22 @@
 
 <!-- impeccable:product-schema 1 -->
 
-<!-- First draft, written from the README, code and commit history. Lines marked
-     "Inferred" have not been confirmed by the owner. -->
-
 ## Platform
 
 web
 
 ## Users
 
-- **Primary (Inferred):** a Roon owner at home, on a computer or phone on the same network as their Roon Core. They want to find something in their library, play it in a room, and adjust it while doing something else.
-- **Secondary (Inferred):** other people in the household, who use the same page without setting anything up.
+- **Primary:** the Roon owner who hosts the player, at home, on a computer or phone on the same network as their Roon Core. They want to find something in their library, play it in a room, and adjust it while doing something else.
+- **Secondary:** other people in the household, who use the same page without setting anything up.
+
+Other Roon owners installing it themselves are not a target audience.
 
 ## Product Purpose
 
 A self-hosted web player for Roon that covers the listen-and-browse loop: find music, choose where it plays, and control it. It is for daily use in place of opening the Roon desktop client.
 
-Success (Inferred): getting from opening the page to hearing the right album in the right room takes a few seconds and no explanation.
+Success: getting from opening the page to hearing the right album in the right room takes a few seconds and no explanation. This comes ahead of exploring the library.
 
 ## Positioning
 
@@ -49,17 +48,14 @@ A stripped-down, album-art-forward take on the Roon client that runs in any brow
 - Browsing follows Roon's session-based browse API. Lists load in pages and can be very long.
 - The Core can be slow, missing or dropped mid-session, and the interface has to show this.
 - Grouped outputs may reject some commands, such as repeating one track.
-- There is no sign-in: anyone who can reach the server can control playback.
+- It is for the home network only. There is no sign-in, so anyone who can reach the server can control playback; use from outside would need sign-in first.
 
 **Terminology:** use Roon's own words: Core, zone, output, group, queue, tags, extension.
-
-**Undecided**
-- Whether to support use outside the home network. This would need sign-in first.
 
 ## Brand Commitments
 
 - The interface calls itself "Roon · web". The name registered with the Core is "Roon Web Interface".
-- Voice (Inferred from the current copy): short, plain and specific, saying what happened and what to do next. For example, "Connection lost. Reconnecting…".
+- Voice, as in the current copy: short, plain and specific, saying what happened and what to do next. For example, "Connection lost. Reconnecting…".
 
 ## Evidence on Hand
 
@@ -68,7 +64,7 @@ A stripped-down, album-art-forward take on the Roon client that runs in any brow
 
 ## Product Principles
 
-All inferred; to be confirmed.
+Proposed from the purpose above and how the player works today; not individually confirmed by the owner.
 
 1. **Listening comes first.** What is playing, where, and how to change it are always within reach.
 2. **Always clear about the room.** Show which zone a control affects before it makes a sound.
@@ -79,4 +75,4 @@ All inferred; to be confirmed.
 ## Accessibility & Inclusion
 
 - Existing behavior to preserve: keyboard operation of browsing and playback, labelled controls, visible focus, reduced-motion support, and layouts that work down to small phones.
-- No formal standard has been set. WCAG 2.2 AA is proposed (Inferred).
+- No formal standard has been set. WCAG 2.2 AA is proposed, not yet confirmed.
